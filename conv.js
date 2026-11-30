@@ -25,7 +25,11 @@ window.ZConv = (function () {
   const CONV_VERSION = 'conv-2026-11-13.1';
   const CLEAN_PROMPT_VERSION = 'clean-2026-11-13.1';
 
-  const DB_NAME = 'zenus_materials';       // 跟 materials 同一个库，旁边两个新 store
+  const DB_NAME = 'zenus_materials';       // 旧设备级库名：独立调用（conv-test）时的兜底
+  // 家庭账户（2026-11-30）：材料库按人分区，库 = zenus_materials__<id>。
+  // app.js 注入 window.__zenusMatDbName()；单独加载本文件（测试）时退回旧名。
+  const dbName = () => (typeof window !== 'undefined' && window.__zenusMatDbName)
+    ? window.__zenusMatDbName() : DB_NAME;
   const DB_VER = 2;
   const S_MAT = 'materials';               // 旧的正文缓存（app.js 写）
   const S_DOC = 'documents';               // 文档身份：一份文件一条
@@ -86,12 +90,12 @@ window.ZConv = (function () {
   // 谁先打开都不会把另一边的数据弄丢。版本号必须一致（都是 2），否则会 VersionError。
   function openDb() {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VER);
+      const req = indexedDB.open(dbName(), DB_VER);
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error('IndexedDB 打开超时（' + DB_NAME + '）'));
+        reject(new Error('IndexedDB 打开超时（' + dbName() + '）'));
       }, 8000);
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -121,7 +125,7 @@ window.ZConv = (function () {
         clearTimeout(timer);
         if (settled) return;
         settled = true;
-        reject(new Error('IndexedDB 被占用（' + DB_NAME + '）'));
+        reject(new Error('IndexedDB 被占用（' + dbName() + '）'));
       };
     });
   }

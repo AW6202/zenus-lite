@@ -249,7 +249,7 @@ const FIXTURE = `
           json: async () => ({ content: ZSync.b64encode(JSON.stringify({ hello: 1 })), sha: 'sha-1', name: 'a.json' }),
         };
       };
-      const t = ZSync.ghTransport({ token: 'x', repo: 'owner/repo', fetchImpl: fakeFetch });
+      const t = ZSync.githubDriver({ token: 'x', repo: 'owner/repo', fetchImpl: fakeFetch });
       const one = await t.get('alice/dev-a.json');
       const two = await t.get('alice/dev-a.json');
       return { calls: calls.map((c) => c.inm), firstSha: one.sha, secondCached: !!two.cached, secondSha: two.sha };
@@ -276,6 +276,86 @@ const FIXTURE = `
     `);
     check('自己文件里带上合并结果、别人文件不被改写（各自只写自己那份）',
       own.aFileHasOnlyOwnOrMerged && own.bFileGotBoth && own.files === 2, own);
+
+    // ── 8.（2026-11-30 家庭账户）syncNow 只列当前人目录，旧 devices/ 不再读 ──
+    // 旧代码列 devices/ 必挂。
+    const personOnly = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      // 旧布局里留一个别的设备的整包文件（升级前的数据）
+      cloud.set('devices/dev-old.json', { content: ZSync.b64encode(JSON.stringify({
+        schema: 2, person: '', device: 'dev-old', updatedAt: 10,
+        records: { 'doc-old': ZSync.recordOf({ doc: book('doc-old', 'k-old', '旧书'), archive: arc, position: pos(10, 1, 'dev-old'), device: 'dev-old' }) },
+      })), sha: 's-old' });
+      const rec = { 'doc-new': ZSync.recordOf({ doc: book('doc-new', 'k-new', '新书'), archive: arc, position: pos(20, 1, 'dev-a'), device: 'dev-a' }) };
+      const r = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: rec, now: 20 });
+      return {
+        files: Array.from(cloud.keys()).sort(),
+        gotOld: !!r.state.records['doc-old'],       // 必须是 false：旧目录不回读（回填是整包层一次性的事）
+        hasNew: !!r.state.records['doc-new'],
+        path: r.path,
+        listed: r.devices,
+      };
+    `);
+    check('记录层只列当前人目录：devices/ 里的旧文件不再被合并进来',
+      personOnly.gotOld === false && personOnly.hasNew === true
+      && personOnly.path === 'p-alice/dev-a.json'
+      && !personOnly.listed.includes('dev-old.json'), personOnly);
+    check('整包目录按人分开：自己文件写在 <id>/<设备>.json，旧 devices/ 文件原样保留',
+      personOnly.files.join(',') === 'devices/dev-old.json,p-alice/dev-a.json', personOnly.files);
+
+    // ── 9.（2026-11-30）driver 抽象：oneDriveDriver 抛错且不回落 GitHub ──
+    // 旧代码没有 driver，必挂。
+    const driver = await cdp.eval(`
+      const out = { hasGithub: typeof ZSync.githubDriver === 'function', threw: false, msg: '' };
+      try { ZSync.oneDriveDriver(); } catch (e) { out.threw = true; out.msg = String(e.message || e); }
+      const g = ZSync.githubDriver({ token: 'x', repo: 'o/r', fetchImpl: async () => ({ status: 404, ok: false, headers: { get: () => null }, json: async () => ({}) }) });
+      out.driverShape = typeof g.get === 'function' && typeof g.put === 'function' && typeof g.list === 'function';
+      return out;
+    `);
+    check('oneDriveDriver() 调用即抛「未实现」，githubDriver 保留 {get,put(,list)} 形状',
+      driver.hasGithub && driver.threw && /未实现/.test(driver.msg) && driver.driverShape, driver);
+
+    // ── 10.（2026-11-30）srs 入记录级同步：updatedAt 新者胜 + 墓碑同删 ──
+    // 旧代码不同步 srs，必挂。
+    const srs = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const srsRow = (reps, updatedAt) => ({ cardId: 'card-x', due: updatedAt, stability: 3, difficulty: 5,
+        elapsed_days: 0, scheduled_days: 1, reps, lapses: 0, updatedAt });
+      // A：card-x reps=1（旧）；B：card-x reps=2（新）；B 还删了 card-dead（墓碑）
+      const aRec = { 'doc-1': ZSync.recordOf({ doc: book('doc-1', 'k1', '书 1'), archive: arc, position: pos(10, 1, 'dev-a'), device: 'dev-a' }) };
+      await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: aRec,
+        srs: { 'card-x': srsRow(1, 100), 'card-dead': srsRow(5, 100) }, deletedCards: [], now: 100 });
+      const bRec = { 'doc-1': ZSync.recordOf({ doc: book('doc-1', 'k1', '书 1'), archive: arc, position: pos(20, 2, 'dev-b'), device: 'dev-b' }) };
+      const rb = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-b', records: bRec,
+        srs: { 'card-x': srsRow(2, 200) }, deletedCards: ['card-dead'], now: 200 });
+      // A 再拉：card-x 应该变成 B 的新值，card-dead 应该被墓碑删掉
+      const aRec2 = JSON.parse(JSON.stringify(rb.state.records));
+      const ra2 = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: aRec2,
+        srs: { 'card-x': srsRow(1, 100), 'card-dead': srsRow(5, 100) }, deletedCards: [], now: 300 });
+      return {
+        bTookNew: rb.state.srs['card-x'] && rb.state.srs['card-x'].reps === 2,
+        bDeletedDead: !rb.state.srs['card-dead'],
+        aTookNew: ra2.state.srs['card-x'] && ra2.state.srs['card-x'].reps === 2,
+        aDeletedDead: !ra2.state.srs['card-dead'],
+        deletedCardsUnion: (ra2.state.deletedCards || []).includes('card-dead'),
+      };
+    `);
+    check('srs 按 updatedAt 新者胜合并（A 旧 reps=1 不顶掉 B 新 reps=2）',
+      srs.bTookNew && srs.aTookNew, srs);
+    check('墓碑删掉的卡连 srs 一起删，deletedCards 并集传下去',
+      srs.bDeletedDead && srs.aDeletedDead && srs.deletedCardsUnion, srs);
+
+    // ── 11.（2026-11-30）两个人目录互不可见 ──
+    const sep = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const rec = { 'doc-1': ZSync.recordOf({ doc: book('doc-1', 'k1', '书 1'), archive: arc, position: pos(10, 1, 'dev-a'), device: 'dev-a' }) };
+      await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: rec, now: 10 });
+      // 换个人同步：不该看到 alice 的任何记录
+      const r2 = await ZSync.syncNow({ driver: t, person: 'p-bob', device: 'dev-a', records: {}, now: 20 });
+      return { bobSeesAlice: Object.keys(r2.state.records).length > 0, bobPath: r2.path };
+    `);
+    check('不同使用者的云端目录互不可见（p-bob 看不到 p-alice 的书）',
+      sep.bobSeesAlice === false && sep.bobPath === 'p-bob/dev-a.json', sep);
 
     console.log('');
   } catch (err) {

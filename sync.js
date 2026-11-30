@@ -6,8 +6,8 @@
 // 合并按记录各算各的，A 改了《狄公案》、B 改了《教材》，两边都不丢。
 //
 // 云端布局（一人一仓，每设备一个文件，永远不写同一个文件）：
-//   zenus-state/<人>/<设备>.json
-// 不填「人」时退回旧布局 devices/<设备>.json，老数据照样能读（迁移不丢）。
+//   zenus-state/<人id>/<设备>.json      ← 「人」现在是使用者档案的 id（ASCII），不再是显示名
+// 与整包层（app.js syncNow）必须用同一目录；safeName 保留，只用来防住空值。
 //
 // 合并规则：
 //   位置 / 档案指针 / 书名 → 整条记录按 updatedAt 新的赢（LWW）
@@ -152,7 +152,10 @@ window.ZSync = (function () {
     return new TextDecoder().decode(bytes);
   }
 
-  function ghTransport({ token, repo, fetchImpl }) {
+  // driver 抽象（P1 · 2026-11-30）：SyncDriver = { get(path), put(path, text, sha) }。
+  // githubDriver() = 原 ghTransport 改名（另带 list()，记录级同步列目录用）。
+  // oneDriveDriver() 只留壳：调用即抛错，**不许静默降级成 GitHub**。
+  function githubDriver({ token, repo, fetchImpl }) {
     const f = fetchImpl || ((...a) => fetch(...a));
     let cache = {};
     try { cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') || {}; } catch (e) { cache = {}; }
@@ -209,6 +212,11 @@ window.ZSync = (function () {
     return { get, list, put, _cache: () => cache };
   }
 
+  // OneDrive 只留接口壳：没有实现，谁调谁拿到异常。设置页也只给只读提示，不给切换。
+  function oneDriveDriver() {
+    throw new Error('OneDrive driver 未实现');
+  }
+
   // 目录名：人目录（或旧 devices/）
   function dirOf(person) {
     const p = safeName(person);
@@ -216,18 +224,33 @@ window.ZSync = (function () {
   }
 
   // ── 一轮同步 ──────────────────────────────────────
-  // deps: { transport, person, device, records, now }
+  // deps: { driver, person, device, records, srs, deletedCards, now }
+  //   driver: SyncDriver（githubDriver()；oneDriveDriver() 会抛错，调用方不许吞掉回落）
+  //   person: 使用者 id（不再是显示名；safeName 只用来防住空值）
+  //   srs / deletedCards: P1（2026-11-30）复习状态入同步 —— 一张卡一条
+  //     {cardId, due, stability, difficulty, elapsed_days, scheduled_days, reps, lapses, updatedAt}；
+  //     合并规则 updatedAt 新者胜；deletedCards 里的卡（墓碑删掉的）连同 srs 一起删；
+  //     drafts 不在 srs 表里，天然不同步。**不许**改成整包覆盖（SPEC §2.4 已钉）。
   // 返回 { state, taken, tombstones, revived, devices, uploaded, path }
   async function syncNow(deps) {
-    const { transport, person, device, records, now } = deps;
+    const { person, device, records, now } = deps;
+    const driver = deps.driver || deps.transport;   // transport 是旧参数名，兼容一版
     const mine = emptyState(person, device);
     mine.records = records || {};
     mine.updatedAt = now || Date.now();
+    mine.srs = {};
+    mine.deletedCards = [];
+    const tomb = new Set(deps.deletedCards || []);
+    for (const [id, e] of Object.entries(deps.srs || {})) {
+      if (!e || !id || tomb.has(id)) continue;
+      mine.srs[id] = e;
+    }
+    mine.deletedCards = [...tomb];
     const path = pathOf(person, device);
 
     const dir = dirOf(person);
     let files = [];
-    try { files = await transport.list(dir); } catch (err) { files = []; }
+    try { files = await driver.list(dir); } catch (err) { files = []; }
     let state = mine;
     let taken = 0;
     let tombstones = [];
@@ -239,7 +262,7 @@ window.ZSync = (function () {
       seenDevices.push(f.name.replace(/\.json$/, ''));
       if (f.name === myName) continue;
       let one = null;
-      try { one = await transport.get(dir + '/' + f.name); } catch (err) { continue; }
+      try { one = await driver.get(dir + '/' + f.name); } catch (err) { continue; }
       if (!one || !one.content) continue;
       let remote = null;
       try { remote = JSON.parse(b64decode(one.content)); } catch (err) { continue; }   // 坏文件跳过，不带崩同步
@@ -248,18 +271,30 @@ window.ZSync = (function () {
       taken += r.taken;
       tombstones = tombstones.concat(r.tombstones);
       revived = revived.concat(r.revived);
+      // srs 合并：updatedAt 新者胜；任一侧墓碑删掉的卡同删
+      const remoteTomb = new Set(remote.deletedCards || []);
+      const mergedSrs = { ...(state.srs || {}) };
+      for (const [id, e] of Object.entries(remote.srs || {})) {
+        if (remoteTomb.has(id) || tomb.has(id)) { delete mergedSrs[id]; continue; }
+        const cur = mergedSrs[id];
+        if (!cur || ((e.updatedAt || 0) > (cur.updatedAt || 0))) mergedSrs[id] = e;
+      }
+      for (const id of remoteTomb) delete mergedSrs[id];
+      state.srs = mergedSrs;
+      state.deletedCards = [...new Set([...(state.deletedCards || []), ...remoteTomb])];
     }
 
     // 推自己：先取 sha（ETag 命中时用缓存里的 sha）
-    const own = await transport.get(path).catch(() => null);
+    const own = await driver.get(path).catch(() => null);
     const payload = JSON.stringify(state);
-    await transport.put(path, payload, own && own.sha);
+    await driver.put(path, payload, own && own.sha);
     return { state, taken, tombstones, revived, devices: seenDevices, uploaded: payload.length, path };
   }
 
   return {
     SCHEMA, pathOf, dirOf, safeName, emptyState,
     recordOf, mergeRecord, mergeStates, unionHistory,
-    ghTransport, b64encode, b64decode, syncNow,
+    githubDriver, oneDriveDriver, ghTransport: githubDriver,   // ghTransport 是旧名，留一版兼容
+    b64encode, b64decode, syncNow,
   };
 })();

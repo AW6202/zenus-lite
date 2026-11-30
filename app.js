@@ -1,9 +1,86 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-11-27.4';
+const BUILD = '2026-11-30.1';
 
-const LS = {
+// ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
+// 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
+// name 是显示名（可中文，重命名不移动任何数据）。
+// 分区键：localStorage 以 #<id> 结尾、IndexedDB 库名 __<id> 结尾。
+// 设备级（不分区）：settings / sources / ghcache / schema；书源 zenus_src 保持设备级。
+
+// 按人分区的键：读 LS.xxx 时自动拼 #<当前人 id>。设备级键（settings/sources/schema）不加后缀。
+// ghcache 的键在 sync.js 内部硬编码，天然设备级。
+const PERSON_LS_KEYS = ['progress', 'log', 'known', 'userCards', 'readpos', 'kpoints', 'cardIndex',
+  'inbox', 'inboxDone', 'gen', 'chat'];
+
+// 当前人 id。ensurePeople()（下方）在内存变量加载前跑一次，之后由 switchPerson() 改。
+// 兜底 'p-main'：保证在任何时序下 LS/库名都有合法后缀，绝不出现裸键。
+let __personId = 'p-main';
+function currentPersonId() { return __personId; }
+function currentPerson() {
+  return (settings.people || []).find((p) => p && p.id === __personId) || { id: __personId, name: __personId };
+}
+
+// id 只由 ASCII 组成：优先 safeName 变形，撞了（或中文洗成空）就用 p- + 6 位随机
+function newPersonId(name) {
+  const base = String(name || '').trim().replace(/[^A-Za-z0-9_.-]+/g, '_')
+    .replace(/^_+|_+$/g, '').toLowerCase().slice(0, 24);
+  const taken = new Set(((typeof settings !== 'undefined' && settings.people) || []).map((p) => p && p.id));
+  if (base) {
+    const id = 'p-' + base;
+    if (!taken.has(id)) return id;
+  }
+  let id;
+  do { id = 'p-' + Math.random().toString(36).slice(2, 8); } while (taken.has(id));
+  return id;
+}
+
+// sync.js 里那份 safeName 的同款语义（sync.js 不保证先加载，这里自持一份）
+function personSafeName(s) {
+  return String(s || '').trim().replace(/[^A-Za-z0-9_.-]+/g, '_').slice(0, 64);
+}
+
+// 一次性迁移（写 peopleMigratedAt 后不再进）：
+// 旧 syncPerson（自由字符串）→ people 数组；旧裸 LS 键 → 只读快照拷到 #<id> 键（旧键 7 天后清）。
+function ensurePeople() {
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem('zenus.settings.v1')) || {}; } catch { s = {}; }
+  if (s && s.peopleMigratedAt && Array.isArray(s.people) && s.people.length) {
+    __personId = s.currentPerson || 'p-main';
+    PEOPLE_BOOT = s;
+    return s;
+  }
+  const legacy = String((s && s.syncPerson) || '').trim();
+  const person = legacy
+    ? { id: (personSafeName(legacy) && 'p-' + personSafeName(legacy).toLowerCase().replace(/^_+|_+$/g, '').slice(0, 24)) || 'p-main', name: legacy }
+    : { id: 'p-main', name: '我' };
+  const people = [person];
+  s.people = people;
+  s.currentPerson = person.id;
+  s.peopleMigratedAt = Date.now();
+  // 旧裸键 → 新键的只读快照：拷贝不移动；旧键原样留着，7 天后由清理函数删
+  const snapKeys = [];
+  for (const k of PERSON_LS_KEYS) {
+    const base = LS_BASE_OF[k];
+    const old = localStorage.getItem(base);
+    const neu = localStorage.getItem(base + '#' + person.id);
+    if (old !== null && neu === null) {
+      try { localStorage.setItem(base + '#' + person.id, old); snapKeys.push(base); } catch { /* 满了就留旧键 */ }
+    }
+  }
+  s.peopleSnapshot = { at: s.peopleMigratedAt, keys: snapKeys };
+  try { localStorage.setItem('zenus.settings.v1', JSON.stringify(s)); } catch { /* ignore */ }
+  __personId = s.currentPerson || 'p-main';
+  PEOPLE_BOOT = s;
+  return s;
+}
+// ensurePeople() 在 `let settings` 初始化之前跑（内存变量要从带后缀的键里加载），
+// 它算出的 people/currentPerson 先暂存在这里，settings 建好后再合并进去。
+let PEOPLE_BOOT = null;
+
+// LS_BASE_OF：无后缀基名（迁移与快照清理用）；LS：实际使用的键表（按人自动加 #<id>）
+const LS_BASE_OF = {
   progress: 'zenus.progress.v1',
   log: 'zenus.log.v1',
   settings: 'zenus.settings.v1',
@@ -12,13 +89,33 @@ const LS = {
   userCards: 'zenus.usercards.v1',
   readpos: 'zenus.readpos.v1',
   kpoints: 'zenus.kpoints.v1',
-  cardIndex: 'zenus.cards.index.v1',   // 词 → 卡片 id（跨库去重）
+  cardIndex: 'zenus.cards.index.v1',
   schema: 'zenus.schema.v2',
-  sources: 'zenus.sources.v1',   // Legado 书源（先只存元信息，规则解析下周做）
-  inbox: 'zenus.inbox.v1',       // 原生学习内核的「待确认」卡（阅读器存的）
-  inboxDone: 'zenus.inbox.done.v1',   // 已处理过的待确认（id + 词）：原生不清空，这边要记住，否则会反复出现
-  gen: 'zenus.gen.v1',               // 200037：每章/每天的生成标记（本地键，不参与跨设备同步）
+  sources: 'zenus.sources.v1',
+  inbox: 'zenus.inbox.v1',
+  inboxDone: 'zenus.inbox.done.v1',
+  gen: 'zenus.gen.v1',
 };
+const LS = new Proxy(LS_BASE_OF, {
+  get(t, k) {
+    const base = t[k];
+    if (typeof base !== 'string') return base;
+    return PERSON_LS_KEYS.includes(k) ? base + '#' + currentPersonId() : base;
+  },
+});
+
+// 旧快照清理：peopleSnapshot.at 过了 LEARN_KEEP_DAYS 就删旧裸键（只删迁移时记录过的那些）
+function cleanupPeopleSnapshot() {
+  const snap = settings.peopleSnapshot;
+  if (!snap || !snap.at) return;
+  if (Date.now() - snap.at < 7 * 86400000) return;
+  for (const k of snap.keys || []) { try { localStorage.removeItem(k); } catch { /* ignore */ } }
+  delete settings.peopleSnapshot;
+  try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+}
+
+// 开工先定人：任何按人键被 loadJSON 读到之前必须跑（inboxDone 等在文件前段就加载）。
+ensurePeople();
 
 const DEFAULT_SETTINGS = {
   apiBase: 'https://api.deepseek.com/v1',
@@ -32,6 +129,7 @@ const DEFAULT_SETTINGS = {
   syncRepo: 'AW6202/zenus-state',
   syncDevice: '',
   syncPerson: '',
+  syncDriver: 'github',   // P1（2026-11-30）：同步通道只读提示；OneDrive 未实现，不给切换
   syncLast: 0,        // 上次成功同步的时间戳（0 = 从未成功）；设置页按它标「已 N 天没同步」
   syncError: '',      // 上次失败原因（成功即清空）
   searchKey: '',
@@ -321,7 +419,10 @@ function saveReviewLog() {
 // ── P1 · 学习者数据层（IndexedDB + 导出导入 + FSRS）─────────────
 // 设计口径：localStorage 是旧库/迁移源，IndexedDB zenus_learner 是真源。
 // 迁移只做一次（meta.migration.migratedAt），旧键留 7 天只读快照，不删除。
-const LEARN_DB = 'zenus_learner';
+const LEARN_DB_BASE = 'zenus_learner';
+// 按人分区：库 = zenus_learner__<id>（切人 = 换一整套数据）。
+// zenus_src（书源）与 zenus_test 保持设备级不分区，不在这里。
+function learnDbName() { return LEARN_DB_BASE + '__' + currentPersonId(); }
 const LEARN_DB_VER = 1;
 const LEARN_SCHEMA = 'zenus.learner.v1';
 const FSRS_PIN = 'ts-fsrs@5.1.0 / FSRS-6';
@@ -361,7 +462,7 @@ function cardKey(card) {
 function learnerDb() {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') return reject(new Error('没有 IndexedDB'));
-    const req = indexedDB.open(LEARN_DB, LEARN_DB_VER);
+    const req = indexedDB.open(learnDbName(), LEARN_DB_VER);
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -645,8 +746,145 @@ async function migrateLearner() {
   }
 }
 
-async function persistCardOverride(card, extra) {
-  if (!state.learner.ready) return false;
+// ── 家庭账户 · 首次迁移旧整库（2026-11-30 任务单 §2 P0-4）──────────
+// 旧设备级库 zenus_learner / zenus_materials → zenus_*__<id>（按人）。
+// 只做一次：新库 meta 写 family-migration + 设备级 settings 写 familyDbCopiedAt。
+// 旧库不删；旧 localStorage 裸键作为只读快照保留，7 天后由 cleanupPeopleSnapshot() 清
+// （LEARN_KEEP_DAYS 同款口径）。
+function idbReadWholeRaw(dbName, stores) {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    const probe = async () => {
+      // databases() 可用时先查存在性，避免 open() 把不存在的旧库凭空建出来
+      if (indexedDB.databases) {
+        try {
+          const list = await indexedDB.databases();
+          if (!Array.isArray(list) || !list.some((d) => d && d.name === dbName)) return null;
+        } catch { /* 列不出来就照旧探测 */ }
+      }
+      return new Promise((res) => {
+        const req = indexedDB.open(dbName);
+        req.onsuccess = () => res(req.result);
+        req.onerror = () => res(null);
+        req.onblocked = () => res(null);
+      });
+    };
+    probe().then(async (db) => {
+      if (!db) return resolve(null);
+      try {
+        const present = stores.filter((s) => db.objectStoreNames.contains(s));
+        if (!present.length) { try { db.close(); } catch { /* ignore */ } return resolve(null); }
+        const out = [];
+        for (const s of present) {
+          const rows = await new Promise((res, rej) => {
+            const q = db.transaction(s, 'readonly').objectStore(s).getAll();
+            q.onsuccess = () => res(q.result || []);
+            q.onerror = () => rej(q.error);
+          });
+          for (const r of rows) out.push([s, r]);
+        }
+        try { db.close(); } catch { /* ignore */ }
+        resolve(out);
+      } catch { try { db.close(); } catch { /* ignore */ } resolve(null); }
+    });
+  });
+}
+
+async function migrateOldPersonDbs() {
+  if (!settings.peopleMigratedAt || settings.familyDbCopiedAt) return;
+  let copiedLearner = 0, copiedMat = 0;
+  // 旧学习者库：整库拷（含 meta.migration → migrateLearner() 会识别成已迁移，直接用拷来的数据）
+  try {
+    const rows = await idbReadWholeRaw(LEARN_DB_BASE, LEARN_STORES);
+    if (rows && rows.length) {
+      await idbPutMany(rows);
+      copiedLearner = rows.length;
+    }
+  } catch (err) {
+    state.learner.warn = '旧学习者库迁移失败：' + String(err && err.message || err);
+  }
+  // 旧材料库：materials/documents/archives 三个 store，经 idbOpen() 建好 schema（含索引）再写
+  try {
+    const rows = await idbReadWholeRaw(MAT_DB_BASE, ['materials', 'documents', 'archives']);
+    if (rows && rows.length) {
+      const db = await idbOpen();
+      try {
+        await new Promise((res, rej) => {
+          const stores = [...new Set(rows.map(([s]) => s))];
+          const tx = db.transaction(stores, 'readwrite');
+          for (const [s, r] of rows) tx.objectStore(s).put(r);
+          tx.oncomplete = () => res(true);
+          tx.onerror = () => rej(tx.error);
+        });
+        copiedMat = rows.length;
+      } finally { db.close(); }
+    }
+  } catch (err) {
+    state.learner.warn = (state.learner.warn ? state.learner.warn + '；' : '') + '旧材料库迁移失败：' + String(err && err.message || err);
+  }
+  settings.familyDbCopiedAt = Date.now();
+  try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+  try {
+    await idbPut('meta', {
+      key: 'family-migration', at: settings.familyDbCopiedAt,
+      from: [LEARN_DB_BASE, MAT_DB_BASE], copied: { learner: copiedLearner, mat: copiedMat },
+    });
+  } catch { /* 标记写不进去也不阻断（familyDbCopiedAt 已经挡住重跑） */ }
+}
+
+// ── 家庭账户 · 切换使用者（P0-5）─────────────────────
+// 切换 = flush 未落盘 → 关旧人写入（state.learner.ready=false 挡住）→ 改 currentPerson
+// → 换一整套内存数据（LS 按人后缀自动切换）→ 重开学习库 → 重渲染。
+// 切换期间绝不写旧人的库；切完 ready=true 才放行。
+async function switchPerson(id) {
+  id = String(id || '').trim();
+  if (!id || id === __personId) return false;
+  if (!(settings.people || []).some((p) => p && p.id === id)) return false;
+  // 1) flush 未落盘
+  try {
+    saveJSON(LS.progress, progress);
+    saveReviewLog();
+    saveJSON(LS.known, known);
+    saveJSON(LS.userCards, userCards);
+    saveJSON(LS.inboxDone, inboxDone);
+    saveJSON(LS.readpos, readPositions);
+    saveJSON(LS.kpoints, kpStore);
+    saveJSON(LS.cardIndex, cardIndex);
+    saveInbox();
+    saveJSON(LS.chat, state.chat.slice(-60));
+  } catch { /* 尽力而为，别因为单个键失败就放弃切换 */ }
+  // 2) 挡住一切旧人写入（复习/测验/自动生成都看 state.learner.ready）
+  state.learner.ready = false;
+  // 3) 改 currentPerson（设备级 settings）；切完冷启动直接进这个人
+  __personId = id;
+  settings.currentPerson = id;
+  try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+  // 4) 内存变量换成新人那套（LS Proxy 按新 id 取键）
+  progress = loadJSON(LS.progress, {});
+  known = loadJSON(LS.known, {});
+  userCards = loadJSON(LS.userCards, []);
+  reviewLog = loadJSON(LS.log, []);
+  state.inbox = loadJSON(LS.inbox, []);
+  state.chat = loadJSON(LS.chat, []);
+  inboxDone = loadJSON(LS.inboxDone, {});
+  readPositions = loadJSON(LS.readpos, {});
+  kpStore = loadJSON(LS.kpoints, {});
+  cardIndex = loadJSON(LS.cardIndex, {});
+  // 阅读器里开着的书属于旧人的材料库，一并关掉
+  if (typeof resetBook === 'function') { try { resetBook(); } catch { /* ignore */ } }
+  // 5) 学习库重开：新人是空库 → 标准迁移把 pack 卡写进去；ready 由迁移成功后置 true
+  state.learner = { ready: false, migratedAt: 0, counts: {}, warn: '', overrides: {}, deleted: new Set() };
+  try { await migrateLearner(); }
+  catch (err) {
+    state.learner.warn = '切换使用者后学习库打开失败：' + String(err && err.message || err);
+  }
+  rebuildCardIndex();
+  renderHeader();
+  render();
+  return true;
+}
+
+async function persistCardOverride(card, extra) {  if (!state.learner.ready) return false;
   const row = {
     id: card.id, __override: true, type: cardType(card), front: card.front,
     back: card.back || '', hint: card.hint || '', explain: card.explain || '',
@@ -854,6 +1092,13 @@ let known = loadJSON(LS.known, {});   // 已掌握词表：下次抓生词时跳
 let userCards = loadJSON(LS.userCards, []);  // 阅读时自己存的卡
 let reviewLog = loadJSON(LS.log, []);
 let settings = { ...DEFAULT_SETTINGS, ...loadJSON(LS.settings, {}) };
+// ensurePeople() 在 settings 建好之前跑的，把 people/currentPerson/迁移标记合并进来
+if (PEOPLE_BOOT) {
+  settings.people = PEOPLE_BOOT.people;
+  settings.currentPerson = PEOPLE_BOOT.currentPerson;
+  settings.peopleMigratedAt = PEOPLE_BOOT.peopleMigratedAt;
+  settings.peopleSnapshot = PEOPLE_BOOT.peopleSnapshot || null;
+}
 state.inbox = loadJSON(LS.inbox, []);
 state.chat = loadJSON(LS.chat, []);
 
@@ -861,7 +1106,11 @@ state.chat = loadJSON(LS.chat, []);
 // 以前导入的正文只存在内存（RDR.book），关掉 App 就没了：读过的文章、打开过的书都得重来一遍。
 // 现在把章节正文存进 IndexedDB，阅读器首页列出「最近读过」，点一下接着读。
 // 注意：EPUB 的图片是 blob URL，存不下来（只存文字）；PDF 字节太大也不存。
-const MAT_DB = 'zenus_materials';
+const MAT_DB_BASE = 'zenus_materials';
+// 材料库按人分区（书不共享）：库 = zenus_materials__<id>。
+// conv.js 也开这个库（documents/archives 两个 store），经 window.__zenusMatDbName 取同一份名字。
+function matDbName() { return MAT_DB_BASE + '__' + currentPersonId(); }
+window.__zenusMatDbName = matDbName;
 const MAT_STORE = 'materials';
 const MAT_MAX = 20;                            // 文本类（只存 chapters）最近上限
 const MAT_BLOB_MAX = 5;                        // 带 blob 的 PDF/图片/漫画最近上限
@@ -871,7 +1120,7 @@ const MAT_TOO_BIG = '太大 · 未保存内容';
 
 function idbOpen() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(MAT_DB, 2);
+    const req = indexedDB.open(matDbName(), 2);
     // WebView 的 IndexedDB 一旦坏掉，open() 可能永远不回调——页面就永远停在加载态，
     // 看起来就是「这一页打不开」。给个上限：超时按失败算，页面降级（空书架/不入库），
     // 错误会走全局错误条画在屏幕上，而不是静默卡死。
@@ -879,7 +1128,7 @@ function idbOpen() {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(new Error('IndexedDB 打开超时（' + MAT_DB + '）'));
+      reject(new Error('IndexedDB 打开超时（' + matDbName() + '）'));
     }, 8000);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -913,7 +1162,7 @@ function idbOpen() {
       clearTimeout(timer);
       if (settled) return;
       settled = true;
-      reject(new Error('IndexedDB 被占用（' + MAT_DB + '）'));
+      reject(new Error('IndexedDB 被占用（' + matDbName() + '）'));
     };
   });
 }
@@ -2775,8 +3024,9 @@ async function cloudBackupAll(btn) {
       if (!blob) { skipped++; continue; }
       const file = await cloudStageBlob(blob, m.name || 'material');
       const safe = String(m.name || 'material').replace(/[^\w.\-一-龥]+/g, '_').slice(-60);
+      // 书不共享（2026-11-30）：备份路径按使用者分开 <rootDir>/<人id>/books/
       const up = await coreCall('cloud.upload', {
-        file, remote: st.rootDir + '/books/' + safe,
+        file, remote: st.rootDir + '/' + currentPersonId() + '/books/' + safe,
       }, 900000);
       await matPut({
         ...m,
@@ -2832,12 +3082,25 @@ function renderSettings() {
     </div>
     <div class="row" style="margin-top:16px"><button class="btn primary" id="saveSettings">保存</button></div>
 
+    <h2>使用者</h2>
+    <div class="hint">不同使用者各自一套数据（进度/卡片/复习/书），互不相通；书不共享。
+    切换后冷启动直接进上次用的人。</div>
+    <label class="f">当前使用者</label>
+    <select class="t" id="s-person">
+      ${(settings.people || []).map((p) => `<option value="${esc(p.id)}"${p.id === currentPersonId() ? ' selected' : ''}>${esc(p.name || p.id)}</option>`).join('')}
+    </select>
+    <div class="row" style="margin-top:8px">
+      <button class="btn" id="personAdd">新增使用者</button>
+      <button class="btn" id="personRename">重命名</button>
+    </div>
+    <div class="hint" id="personMsg"></div>
+
     <h2>跨设备同步</h2>
     <div class="hint">私有仓库 ${esc(settings.syncRepo)}；本机设备号 ${esc(deviceId())}。
     每台设备只写自己的文件，打开时合并，写操作不会互相覆盖。<br>
-    书和阅读位置按<b>一本书一条记录</b>合并（带删除墓碑），复习进度按设备文件合并。</div>
-    <label class="f">这台设备属于谁（同一个人名才互相合并；留空 = 只这台设备）</label>
-    <input class="t" id="s-person" value="${esc(settings.syncPerson || '')}" placeholder="alice / 你自己认的名字">
+    书和阅读位置按<b>一本书一条记录</b>合并（带删除墓碑），复习进度按设备文件合并。
+    同步目录按使用者分开：云端 <b>${esc(personSafeName(currentPersonId()))}/</b> 下才是这台设备的数据。<br>
+    同步通道：GitHub（OneDrive 预留，未实现）。</div>
     <label class="f">GitHub Token（只给这个仓库 contents 读写）</label>
     <input class="t" id="s-gh" type="password" value="${esc(settings.syncToken)}" placeholder="github_pat_...">
     <label class="f">仓库</label>
@@ -2849,8 +3112,7 @@ function renderSettings() {
     </div>
 
     <h2>网盘备份（大文件）</h2>
-    <div class="hint" id="cloudStatus">正在检查…</div>
-    <label class="f">百度网盘 AppKey</label>
+    <div class="hint" id="cloudStatus">正在检查…</div>    <label class="f">百度网盘 AppKey</label>
     <input class="t" id="s-bapp" value="${esc(settings.baiduAppKey || '')}" placeholder="开放平台的应用 AppKey">
     <label class="f">百度网盘 SecretKey（只存在本机）</label>
     <input class="t" id="s-bsecret" type="password" value="${esc(settings.baiduSecret || '')}" placeholder="SecretKey">
@@ -2908,7 +3170,7 @@ function renderSettings() {
     if ($('#s-vkey')) settings.visionKey = $('#s-vkey').value.trim();
     settings.syncToken = ($('#s-gh') || {}).value != null ? $('#s-gh').value.trim() : settings.syncToken;
     settings.syncRepo = (($('#s-repo') || {}).value || '').trim() || settings.syncRepo;
-    settings.syncPerson = ($('#s-person') || {}).value != null ? $('#s-person').value.trim() : settings.syncPerson;
+    // syncPerson 是旧字段（2026-11-30 起人 = people/currentPerson，id 分区），保存时不再从输入框改写
     settings.dailyNew = Math.max(0, Number($('#s-new').value) || 0);
     settings.autoGen = $('#s-autogen') ? $('#s-autogen').checked : true;
     settings.ctxMsgs = Math.max(0, Math.min(40, Number($('#s-ctx').value) || 0));
@@ -2976,7 +3238,6 @@ function renderSettings() {
   if (ds) ds.onclick = async () => {
     settings.syncToken = $('#s-gh').value.trim();
     settings.syncRepo = $('#s-repo').value.trim() || settings.syncRepo;
-    settings.syncPerson = ($('#s-person').value || '').trim();
     saveJSON(LS.settings, settings);
     await syncNow();
     renderSettings();
@@ -2985,9 +3246,44 @@ function renderSettings() {
   if (ss) ss.onclick = () => {
     settings.syncToken = $('#s-gh').value.trim();
     settings.syncRepo = $('#s-repo').value.trim() || settings.syncRepo;
-    settings.syncPerson = ($('#s-person').value || '').trim();
     saveJSON(LS.settings, settings);
     toast('已保存');
+  };
+
+  // 使用者：下拉切换 + 新增 + 重命名（P0-5，2026-11-30）
+  // 切换 = switchPerson()：flush → 挡写 → 换 currentPerson → 换整套数据 → 重开库 → 重渲染
+  const personSel = $('#s-person');
+  if (personSel) personSel.onchange = async () => {
+    const id = personSel.value;
+    const ok = await switchPerson(id);
+    $('#personMsg').textContent = ok
+      ? '已切换到「' + ((settings.people || []).find((p) => p.id === id) || {}).name + '」'
+      : '切换失败';
+    if (ok) renderSettings();
+  };
+  const personAdd = $('#personAdd');
+  if (personAdd) personAdd.onclick = async () => {
+    const name = (window.prompt('新使用者的显示名字（可中文）：') || '').trim();
+    if (!name) return;
+    const id = newPersonId(name);
+    if ((settings.people || []).some((p) => p.id === id)) {
+      $('#personMsg').textContent = '重名了，再点一次会换随机 id';
+    }
+    settings.people = [...(settings.people || []), { id, name }];
+    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    const ok = await switchPerson(id);
+    $('#personMsg').textContent = ok ? '已创建并切换到「' + name + '」' : '创建失败';
+    if (ok) renderSettings();
+  };
+  const personRename = $('#personRename');
+  if (personRename) personRename.onclick = () => {
+    const cur = currentPerson();
+    const name = (window.prompt('改成什么名字？（只改显示名，id 和数据都不动）', cur.name || '') || '').trim();
+    if (!name) return;
+    settings.people = (settings.people || []).map((p) => (p.id === cur.id ? { ...p, name } : p));
+    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    renderSettings();
+    toast('已改名（数据不动）');
   };
 
   // 网盘：状态 / 凭据 / 授权 / 批量备份（批量层）
@@ -2995,9 +3291,12 @@ function renderSettings() {
   if (csEl) {
     if (!nativePort()) csEl.textContent = '浏览器模式：批量层要在 App 里用';
     else cloudStatus().then((st) => {
+      // P2（2026-11-30）：App 预置了百度凭据时，本地两个输入框可以空着，直接授权/备份
       csEl.textContent = !st ? 'App 版本过旧（缺 cloud.* 桥命令）'
         : (st.configured ? '已授权 · 目录 ' + st.rootDir
-          : (st.hasCredentials ? '已填凭据，还没授权' : '还没填 AppKey / SecretKey'));
+          : (st.hasCredentials ? '已填凭据，还没授权'
+            : (st.preset ? '已由 App 预置凭据（本地没填），可直接点「授权」或「备份书架材料」'
+              : '还没填 AppKey / SecretKey')));
     });
   }
   const bSave = $('#baiduSave');
@@ -3553,19 +3852,39 @@ async function syncNow(opts) {
   }
   try {
     if (!quiet) toast('同步中…');
-    // 1) 拉所有设备的文件并合并
-    const dir = await ghGet('devices');
+    // P1（2026-11-30）：整包层目录 = <人id>/，与记录层（sync.js pathOf）同一目录。
+    // 只列、只合并当前人的目录；推 '<id>/' + deviceId() + '.json'。
+    const dir = personSafeName(currentPersonId()) || 'p-main';
+    // 一次性回填：旧 devices/*.json（升级前的整包数据）合并进当前人目录，
+    // 写 devicesMigratedAt 后不再读旧目录（旧文件留在云端不删）。
+    if (!settings.devicesMigratedAt) {
+      try {
+        const old = await ghGet('devices');
+        if (Array.isArray(old)) {
+          for (const f of old) {
+            if (!f || !f.name || !f.name.endsWith('.json')) continue;
+            const one = await ghGet('devices/' + f.name);
+            if (!one || !one.content) continue;
+            await mergeState(JSON.parse(b64decode(one.content)));
+          }
+        }
+      } catch { /* 旧目录读不到就跳过，不影响本轮同步 */ }
+      settings.devicesMigratedAt = Date.now();
+      try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    }
+    // 1) 拉当前人目录下所有设备的文件并合并
+    const listing = await ghGet(dir);
     let pulled = 0, files = 0;
-    for (const f of (Array.isArray(dir) ? dir : [])) {
+    for (const f of (Array.isArray(listing) ? listing : [])) {
       if (!f.name.endsWith('.json') || f.name === deviceId() + '.json') continue;
-      const one = await ghGet('devices/' + f.name);
+      const one = await ghGet(dir + '/' + f.name);
       if (!one || !one.content) continue;
       pulled += await mergeState(JSON.parse(b64decode(one.content)));
       files++;
     }
     // 2) 推自己的文件
-    const own = await ghGet('devices/' + deviceId() + '.json');
-    await ghPut('devices/' + deviceId() + '.json', await localState(), own && own.sha);
+    const own = await ghGet(dir + '/' + deviceId() + '.json');
+    await ghPut(dir + '/' + deviceId() + '.json', await localState(), own && own.sha);
     // 3) 记录级同步（A 批）：书 + 阅读位置 + 删除墓碑，一本书一条。
     //    整包那份只管复习进度；书和位置走这里，两台设备交替用才不互相盖掉。
     let rec = null;
@@ -3589,7 +3908,14 @@ async function syncNow(opts) {
   }
 }
 
-// 把本机的「书 + 位置」整理成记录，交给 ZSync 合并，再把远端结果落回本机。
+// driver 抽象（P1 2026-11-30）：sync.js 里 githubDriver() = 原 ghTransport；
+// oneDriveDriver() 未实现，调用即抛错 —— 绝不静默回落 GitHub。
+function syncDriverFor() {
+  if (settings.syncDriver === 'onedrive') return window.ZSync.oneDriveDriver();
+  return window.ZSync.githubDriver({ token: settings.syncToken, repo: settings.syncRepo });
+}
+
+// 把本机的「书 + 位置 + 复习状态」整理成记录，交给 ZSync 合并，再把远端结果落回本机。
 // 位置键 = documents 里的 key（材料 id），不是 docId —— 阅读位置一直按前者存。
 async function syncRecords() {
   const docs = await ZConv.docAll();
@@ -3599,11 +3925,32 @@ async function syncRecords() {
     const key = d.key || d.docId;
     records[d.docId] = ZSync.recordOf({ doc: d, archive: arc, position: readPositions[key], device: deviceId() });
   }
+  // P1（2026-11-30）：复习状态（srs 表）纳入记录级同步。一张卡一条
+  // {cardId, due, stability, difficulty, elapsed_days, scheduled_days, reps, lapses, updatedAt}；
+  // drafts 不在 srs 表里，天然不同步；墓碑删掉的卡由 deletedCards 带去云端同删。
+  const srsMap = {};
+  const deletedIds = state.learner && state.learner.ready ? [...state.learner.deleted] : [];
+  if (state.learner && state.learner.ready) {
+    try {
+      for (const row of await idbAll('srs')) {
+        if (!row || !row.cardId) continue;
+        srsMap[row.cardId] = {
+          cardId: row.cardId, due: Number(row.due) || 0,
+          stability: Number(row.stability) || 0, difficulty: Number(row.difficulty) || 0,
+          elapsed_days: Number(row.elapsed_days) || 0, scheduled_days: Number(row.scheduled_days) || 0,
+          reps: Number(row.reps) || 0, lapses: Number(row.lapses) || 0,
+          updatedAt: Number(row.updatedAt) || 0,
+        };
+      }
+    } catch { /* srs 读不到就只同步书 */ }
+  }
   const r = await ZSync.syncNow({
-    transport: ZSync.ghTransport({ token: settings.syncToken, repo: settings.syncRepo }),
-    person: settings.syncPerson,
+    driver: syncDriverFor(),
+    person: currentPersonId(),
     device: deviceId(),
     records,
+    srs: srsMap,
+    deletedCards: deletedIds,
   });
   let moved = 0;
   for (const [docId, rec] of Object.entries(r.state.records || {})) {
@@ -3619,6 +3966,29 @@ async function syncRecords() {
     }
   }
   if (moved) saveJSON(LS.readpos, readPositions);
+  // 远端 srs 落回本机：updatedAt 新者胜；卡被墓碑删掉时同删 srs。
+  if (state.learner && state.learner.ready && r.state && r.state.srs) {
+    const remoteDeleted = new Set(r.state.deletedCards || []);
+    try {
+      for (const [cardId, e] of Object.entries(r.state.srs)) {
+        if (!e || remoteDeleted.has(cardId)) continue;
+        const local = await idbGet('srs', cardId);
+        if (local && (Number(local.updatedAt) || 0) >= (Number(e.updatedAt) || 0)) continue;
+        await idbPut('srs', {
+          ...(local || {}),
+          cardId,
+          due: Number(e.due) || 0, stability: Number(e.stability) || 0,
+          difficulty: Number(e.difficulty) || 0, elapsed_days: Number(e.elapsed_days) || 0,
+          scheduled_days: Number(e.scheduled_days) || 0, reps: Number(e.reps) || 0,
+          lapses: Number(e.lapses) || 0, updatedAt: Number(e.updatedAt) || Date.now(),
+          version: 'FSRS-6',
+        });
+      }
+      for (const cardId of remoteDeleted) {
+        if (await idbGet('srs', cardId)) await idbDelete('srs', cardId);
+      }
+    } catch (err) { state.learner.warn = '复习状态同步落库失败：' + String(err && err.message || err); }
+  }
   return { books: Object.keys(r.state.records || {}).length, tombstones: (r.tombstones || []).length, moved };
 }
 
@@ -8749,7 +9119,7 @@ async function collectDiag() {
         + ((est.quota || 0) / 1048576).toFixed(0) + ' MB');
     }
   } catch (e) { L.push('存储：查不到（' + e.message + '）'); }
-  L.push('IndexedDB 材料库：' + await idbProbeDb(MAT_DB, 1, 8000));
+  L.push('IndexedDB 材料库：' + await idbProbeDb(matDbName(), 1, 8000));
   L.push('IndexedDB 书源库：' + await idbProbeDb(SRC_DB, 1, 8000));
   try {
     const reg = await navigator.serviceWorker.getRegistration();
@@ -10179,6 +10549,11 @@ function migrateCardsV2() {
   }
   try {
     migrateCardsV2();
+    // 家庭账户（2026-11-30）：旧整库 → 按人库的一次性搬迁，必须在标准迁移之前跑
+    //（拷过去的 meta.migration 会被 migrateLearner() 识别，直接用旧库数据，不重算）
+    try { await migrateOldPersonDbs(); }
+    catch (err) { console.error('[zenus] migrateOldPersonDbs failed', err); }
+    cleanupPeopleSnapshot();
     try { await migrateLearner(); }
     catch (err) {
       // 迁移失败不能静默：状态页 + 日志都要能看见，且不删任何旧键

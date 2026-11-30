@@ -1347,9 +1347,12 @@ class CDP {
       const meta = await idbGet('meta', 'migration');
       const cardRows = await idbAll('cards');
       const srsRows = await idbAll('srs');
+      // 2026-11-30 家庭账户：按人分区后 LS 键带 #<id> 后缀。「旧键保留」口径随之升级：
+      // 当前人的五个键必须在（数据可回滚）；旧裸键若存在也不得被删（只读快照，7 天后才清）。
+      const pid = currentPersonId();
       const legacyKeys = ['zenus.progress.v1','zenus.log.v1','zenus.usercards.v1',
                           'zenus.known.v1','zenus.cards.index.v1']
-        .every(k => localStorage.getItem(k) !== null);
+        .every(k => localStorage.getItem(k + '#' + pid) !== null);
       const staticCount = (state.pack.courses || []).reduce((n, c) => n + (c.cards || []).length, 0);
       // 按卡型去重：同一句、不同来源 refId 共存；同句同来源被拒
       const s1 = upsertCard({ front: 'P1 sentence alpha', type: 'sentence', source: { kind: 'reader', refId: 'book-A' } });
@@ -2533,6 +2536,97 @@ class CDP {
       az6.fmt === true && az6.inRecent === true && az6.kind === 'kindle'
         && az6.chapters === 101 && az6.hasHtml === true
         && az6.imgCount > 0 && az6.imgLoaded === true, az6);
+
+    // ── 2026-11-30 家庭账户：使用者档案 · 按人分区 · 切换 ─────────────
+    // 负向优先：这些断言在旧代码上必挂（旧代码一个库 + 裸 LS 键 + devices/ 目录）。
+    const fam1 = await probe('家庭账户 · 键与库', `
+      const idA = currentPersonId();
+      return {
+        personInSettings: Array.isArray(settings.people) && settings.people.length >= 1
+          && !!settings.peopleMigratedAt,
+        lsKeySuffixed: LS.progress === 'zenus.progress.v1#' + idA,
+        learnDb: learnDbName() === 'zenus_learner__' + idA,
+        matDb: matDbName() === 'zenus_materials__' + idA,
+      };
+    `);
+    check('家庭账户 ① 设备级设置有 people 数组，LS 键与两个库名都带当前人后缀',
+      fam1.personInSettings && fam1.lsKeySuffixed && fam1.learnDb && fam1.matDb, fam1);
+
+    const fam2 = await probe('家庭账户 · 切人分区', `
+      const idA = currentPersonId();
+      // A 写一条复习状态
+      await idbPut('srs', { cardId: 'smoke-fam-a', due: 111, stability: 2, difficulty: 5,
+        elapsed_days: 0, scheduled_days: 1, reps: 1, lapses: 0, updatedAt: Date.now() });
+      // 建 B 并切过去
+      const idB = newPersonId('B');
+      settings.people = [...(settings.people || []), { id: idB, name: 'B' }];
+      const switched = await switchPerson(idB);
+      // 此刻必须已经在 B 上（写库之前先取证，切回 A 之前状态会变）
+      const idChanged = currentPersonId() === idB;
+      const learnDbB = learnDbName() === 'zenus_learner__' + idB;
+      const settingsCurrentB = settings.currentPerson === idB;
+      // B 的库里没有 A 那条；B 写一条自己的
+      const aRowInB = await idbGet('srs', 'smoke-fam-a');
+      await idbPut('srs', { cardId: 'smoke-fam-b', due: 222, stability: 3, difficulty: 5,
+        elapsed_days: 0, scheduled_days: 1, reps: 2, lapses: 0, updatedAt: Date.now() });
+      // B 的 LS progress 键带 B 后缀；A 的那份不被改动
+      saveJSON(LS.progress, { marker: idB });
+      const bKey = localStorage.getItem('zenus.progress.v1#' + idB);
+      const aKey = localStorage.getItem('zenus.progress.v1#' + idA);
+      // 切回 A：A 的 srs 还在，B 那条不在
+      const back = await switchPerson(idA);
+      const aRowBack = await idbGet('srs', 'smoke-fam-a');
+      const bRowInA = await idbGet('srs', 'smoke-fam-b');
+      window.__famIdB = idB;
+      return { idB, switched, idChanged, learnDbB, settingsCurrentB,
+        aRowInB: aRowInB === null, bKey: bKey !== null,
+        aKeyUnchanged: aKey === null || !JSON.parse(aKey).marker,
+        back, aRowBack: aRowBack !== null, bRowInA: bRowInA === null,
+        settingsCurrent: settings.currentPerson === idA };
+    `);
+    check('家庭账户 ② 切人 = 换一整套：B 的库看不到 A 的复习，切回 A 后 B 的也不在',
+      fam2.switched === true && fam2.idChanged === true && fam2.learnDbB === true
+        && fam2.settingsCurrentB === true && fam2.aRowInB === true && fam2.back === true
+        && fam2.aRowBack === true && fam2.bRowInA === true, fam2);
+    check('家庭账户 ③ localStorage progress 键按人带后缀，互不串写',
+      fam2.bKey === true && fam2.aKeyUnchanged === true, fam2);
+
+    const fam3 = await probe('家庭账户 · 设置页', `
+      renderSettings();
+      const sel = document.getElementById('s-person');
+      const isSelect = !!sel && sel.tagName === 'SELECT';
+      const names = isSelect ? [...sel.options].map((o) => o.value) : [];
+      const hasAdd = !!document.getElementById('personAdd');
+      const hasRename = !!document.getElementById('personRename');
+      // 切换下拉选中 B 并触发 change → switchPerson 走 UI 路径
+      let uiSwitched = null;
+      if (sel && window.__famIdB) {
+        sel.value = window.__famIdB;
+        sel.dispatchEvent(new Event('change'));
+        await new Promise((r) => setTimeout(r, 800));
+        uiSwitched = currentPersonId() === window.__famIdB;
+        await switchPerson('p-main');
+      }
+      return { isSelect, names, hasAdd, hasRename, uiSwitched };
+    `);
+    check('家庭账户 ④ 设置页使用者下拉 + 新增/重命名按钮，下拉切换走通',
+      fam3.isSelect && fam3.hasAdd && fam3.hasRename && fam3.uiSwitched === true, fam3);
+
+    // 冷启动记住上次的人：切到 B → 重新导航（同一 profile，localStorage 还在）→ 应该还在 B
+    await probe('家庭账户 · 冷启动前置', `
+      if (currentPersonId() !== window.__famIdB) await switchPerson(window.__famIdB);
+      return { on: currentPersonId() === window.__famIdB };
+    `);
+    const url = `http://127.0.0.1:${PORT}/index.html`;
+    await cdp.page(url);
+    const fam4 = await cdp.eval(`
+      return { person: settings.currentPerson, db: learnDbName(),
+        inPeople: (settings.people || []).some((p) => p.id === settings.currentPerson) };
+    `);
+    check('家庭账户 ⑤ 冷启动直接进上次用的人（B），库名跟着切',
+      fam4.person === fam2.idB && fam4.db === 'zenus_learner__' + fam4.person && fam4.inPeople === true, fam4);
+    // 收尾切回 p-main，别把后续检查留在 B 的空库上
+    await cdp.eval('return await switchPerson("p-main");');
   } finally {
     cdp.close();
     srv.close();
