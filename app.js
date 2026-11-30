@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-11-30.3';
+const BUILD = '2026-11-30.4';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -12,7 +12,7 @@ const BUILD = '2026-11-30.3';
 // 按人分区的键：读 LS.xxx 时自动拼 #<当前人 id>。设备级键（settings/sources/schema）不加后缀。
 // ghcache 的键在 sync.js 内部硬编码，天然设备级。
 const PERSON_LS_KEYS = ['progress', 'log', 'known', 'userCards', 'readpos', 'kpoints', 'cardIndex',
-  'inbox', 'inboxDone', 'gen', 'chat'];
+  'inbox', 'inboxDone', 'gen', 'chat', 'cloudOnly'];
 
 // 当前人 id。ensurePeople()（下方）在内存变量加载前跑一次，之后由 switchPerson() 改。
 // 兜底 'p-main'：保证在任何时序下 LS/库名都有合法后缀，绝不出现裸键。
@@ -105,6 +105,7 @@ const LS_BASE_OF = {
   inbox: 'zenus.inbox.v1',
   inboxDone: 'zenus.inbox.done.v1',
   gen: 'zenus.gen.v1',
+  cloudOnly: 'zenus.cloud.only.v1',   // 云端书库：记录里 cloud 有、本机材料库没的那些（按人）
 };
 const LS = new Proxy(LS_BASE_OF, {
   get(t, k) {
@@ -1160,7 +1161,7 @@ const MAT_TOO_BIG = '太大 · 未保存内容';
 
 function idbOpen() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(matDbName(), 2);
+    const req = indexedDB.open(matDbName(), 3);
     // WebView 的 IndexedDB 一旦坏掉，open() 可能永远不回调——页面就永远停在加载态，
     // 看起来就是「这一页打不开」。给个上限：超时按失败算，页面降级（空书架/不入库），
     // 错误会走全局错误条画在屏幕上，而不是静默卡死。
@@ -1184,6 +1185,11 @@ function idbOpen() {
       if (!db.objectStoreNames.contains('archives')) {
         const a = db.createObjectStore('archives', { keyPath: 'id' });
         a.createIndex('docId', 'docId', { unique: false });
+      }
+      // v3（2026-11-30 云端书库）：差集上传队列。keyPath 'id' = 材料 id，
+      // 同一份材料重复入队只会有一条（幂等）。conv.js 也升到 3 并同样建它。
+      if (!db.objectStoreNames.contains('cloudq')) {
+        db.createObjectStore('cloudq', { keyPath: 'id' });
       }
     };
     req.onsuccess = () => {
@@ -1235,7 +1241,11 @@ async function matPut(rec) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(MAT_STORE, 'readwrite');
     tx.objectStore(MAT_STORE).put(out);
-    tx.oncomplete = () => resolve(true);
+    tx.oncomplete = () => {
+      resolve(true);
+      // P0-1：**落库成功**才入云上传队列（有字节材料）。不 await —— 入队失败不该拖累阅读路径。
+      cloudEnqueue(out).catch(() => { /* 桥不在/库忙都不影响读书 */ });
+    };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -1258,6 +1268,121 @@ async function matDelete(id) {
     tx.oncomplete = () => resolve(true);
     tx.onerror = () => reject(tx.error);
   });
+}
+
+// ── 云端书库 · 差集上传队列（2026-11-30 任务单 P0）──────────────
+// 口径照 Koodo：本地书单 vs 云端书单**求差集**上传，不做「读完就传」。
+// 云端路径 /apps/Aegis/zenus/<personId>/books/<docId>.<ext>：
+// 路径里**不放原名**（中文/重名/长度都难伺候），还原靠记录里的 cloud.origName。
+const CLOUD_DIR = 'books';
+const CLOUD_RETRY_MIN = [1, 2, 4, 8];    // 失败退避（分钟）：1/2/4/8，之后都按 8
+const CLOUD_MAX_TRIES = 5;               // 第 5 次失败停在「失败 M」里等人点重试，不再自动跑
+const CLOUD_DEBOUNCE_MS = 60000;         // 入队后 60 秒防抖再跑（连续导几本只跑一轮）
+
+function errText(e) { return String((e && e.message) || e); }
+
+/** 「有字节材料」= 真存了文件的那种；纯 chapters 的网页长文不算（§3 P3：不上传）。 */
+function matHasBytes(r) {
+  return !!(r && !r.tooBig && (r.blob || (r.images && r.images.length)));
+}
+
+/**
+ * 材料 id → 云端文件名主干。稳定哈希：同一份材料永远同一个名字（幂等靠它），
+ * 又不把中文/`|` 带进 URL 和文件系统。
+ * 材料 id 对带 blob 的材料本来就是 `名字|大小`，所以「本地文件改了 → 新 id → 新 docId」自然成立。
+ */
+function cloudDocId(matId) {
+  const s = String(matId || '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x1000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = ((h1 ^ c) * 0x01000193) >>> 0;
+    h2 = (h2 * 31 + c) >>> 0;
+  }
+  return 'm' + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+function cloudExt(name) {
+  const m = /\.([A-Za-z0-9]{1,8})$/.exec(String(name || ''));
+  return m ? m[1].toLowerCase() : 'bin';
+}
+
+function cloudFileName(mat, docId) {
+  return (docId || cloudDocId(mat && mat.id)) + '.' + cloudExt(mat && mat.name);
+}
+
+function cloudDirOf(rootDir) {
+  return String(rootDir || '').replace(/\/+$/, '') + '/' + currentPersonId() + '/' + CLOUD_DIR;
+}
+
+async function cloudqAll() {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const q = db.transaction('cloudq', 'readonly').objectStore('cloudq').getAll();
+    q.onsuccess = () => resolve(q.result || []);
+    q.onerror = () => reject(q.error);
+  });
+}
+
+async function cloudqPut(rec) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('cloudq', 'readwrite');
+    tx.objectStore('cloudq').put(rec);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function cloudqDel(id) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('cloudq', 'readwrite');
+    tx.objectStore('cloudq').delete(id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function cloudQueueStats() {
+  let all = [];
+  try { all = await cloudqAll(); } catch { all = []; }
+  return {
+    queued: all.filter((x) => !x.failed).length,
+    failed: all.filter((x) => x.failed).length,
+    total: all.length,
+  };
+}
+
+/**
+ * 入队（幂等）：同一材料重复入队只留一条（keyPath=id）。
+ * 已经传过的（清单里 size 对得上）直接跳过 —— 否则每次打开书都白跑一轮上传。
+ */
+async function cloudEnqueue(rec) {
+  if (!nativePort()) return false;              // 浏览器里没有桥：不建队列（§3 #7）
+  if (!matHasBytes(rec)) return false;
+  const size = matBytes(rec);
+  if (rec.cloud && rec.cloud.path && Number(rec.cloud.size) === size) return false;
+  await cloudqPut({
+    id: rec.id, name: rec.name || '', size,
+    queuedAt: Date.now(), tries: 0, nextAt: 0, lastError: '', failed: false,
+  });
+  cloudSchedule();
+  return true;
+}
+
+let cloudTimer = null;
+let cloudBusy = false;
+
+/** 防抖排期：入队后 60 秒跑一次；有失败项时按最近的 nextAt 再叫醒自己。 */
+function cloudSchedule(delay) {
+  if (!nativePort()) return;
+  if (cloudTimer) clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => {
+    cloudTimer = null;
+    cloudSyncOnce({ quiet: true }).catch(() => { /* 后台跑，失败已经写进 stats */ });
+  }, delay == null ? CLOUD_DEBOUNCE_MS : Math.max(1000, delay));
 }
 
 // 一条材料在IndexedDB里实际占的字节数（书架 500MB 口径；tooBig 只有元数据，算 0）
@@ -2579,7 +2704,8 @@ async function renderShelfTab() {
     + banner + matLine
     + (cards ? '<div class="shelfGrid">' + cards + '</div>'
       : '<div class="empty">' + (f === 'book' ? '还没有书' : f === 'web' ? '还没有网页档案'
-        : '书架还空着 —— 在材料里读完点「加入书架」') + '</div>');
+        : '书架还空着 —— 在材料里读完点「加入书架」') + '</div>')
+    + cloudLibHtml();
 
   const srcBtn = document.getElementById('shSources');
   if (srcBtn) srcBtn.onclick = () => renderSourceManager();
@@ -2593,6 +2719,14 @@ async function renderShelfTab() {
       await renderShelfTab();
     };
   }
+
+  // 云端书库的「下载」按钮（只有 App 里才渲染这个按钮；浏览器里是网盘链接，不用绑）
+  view.querySelectorAll('[data-cloud-dl]').forEach((b) => {
+    b.onclick = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      cloudDownload(b.dataset.cloudDl, b);
+    };
+  });
 
   document.querySelectorAll('#shelfFilters button').forEach((b) => {
     b.onclick = () => { state.shelfFilter = b.dataset.filter; render(); };
@@ -3035,7 +3169,14 @@ async function cloudAuthSubmit(code) {
 
 /** 把一段字节分块喂给原生暂存区，返回落盘路径。 */
 async function cloudStageBlob(blobLike, name) {
-  const buf = blobLike instanceof ArrayBuffer ? blobLike : await blobLike.arrayBuffer();
+  // 材料库里的 blob 三种形态都有：Blob（文件选择器）/ Uint8Array（PDF、图片入库时自己切的）/
+  // ArrayBuffer。之前只认后两种里的 ArrayBuffer，Uint8Array 会 TypeError —— 而材料库**主要**存的就是它。
+  let buf;
+  if (blobLike instanceof ArrayBuffer) buf = blobLike;
+  else if (ArrayBuffer.isView(blobLike)) {
+    buf = blobLike.buffer.slice(blobLike.byteOffset, blobLike.byteOffset + blobLike.byteLength);
+  } else if (blobLike && typeof blobLike.arrayBuffer === 'function') buf = await blobLike.arrayBuffer();
+  else throw new Error('这份材料没有可上传的字节');
   const bytes = new Uint8Array(buf);
   const begin = await coreCall('cloud.stage.begin', { name }, 15000);
   const id = begin && begin.id;
@@ -3052,43 +3193,257 @@ async function cloudStageBlob(blobLike, name) {
   return end.file;
 }
 
-/** 把「加入书架」的带 blob 材料逐个传到网盘，成功就把指针写回材料记录。 */
-async function cloudBackupAll(btn) {
-  if (!nativePort()) return toast('要在 App 里用');
-  const st = await cloudStatus();
-  if (!st || !st.configured) return toast('还没授权网盘：先填凭据并授权');
-  const mats = (await matAll()).filter((m) => m.blob || (m.images && m.images.length));
-  if (!mats.length) return toast('没有需要传的材料（纯文本材料只存章节）');
-  btn.disabled = true;
-  const msg = $('#cloudMsg');
-  let ok = 0, skipped = 0, fail = 0;
-  for (const m of mats) {
-    if (msg) msg.textContent = `备份中 ${ok + skipped + fail + 1}/${mats.length}：${m.name || ''}`;
-    try {
-      const size = matBytes(m);
-      if (m.cloud && Number(m.cloud.size) === size) { skipped++; continue; }   // 同大小认为已传过
-      const blob = m.blob || (m.images && m.images[0]);
-      if (!blob) { skipped++; continue; }
-      const file = await cloudStageBlob(blob, m.name || 'material');
-      const safe = String(m.name || 'material').replace(/[^\w.\-一-龥]+/g, '_').slice(-60);
-      // 书不共享（2026-11-30）：备份路径按使用者分开 <rootDir>/<人id>/books/
-      const up = await coreCall('cloud.upload', {
-        file, remote: st.rootDir + '/' + currentPersonId() + '/books/' + safe,
-      }, 900000);
-      await matPut({
-        ...m,
-        cloud: { provider: 'baidu', path: up.path, size: up.size, md5: up.md5, at: Date.now() },
-      });
-      ok++;
-    } catch (e) {
-      fail++;
-      console.warn('cloud backup failed', m.name, e);
+/**
+ * 跑一轮差分同步（P0-3）：列云端目录 → 与本地队列求差集 → 逐个建目录 + 上传，**并发 1**（百度有频控）。
+ * 失败不抛给调用方：写进队列（tries / nextAt / lastError），按 1/2/4/8 分钟退避叫醒自己。
+ * 返回 {ok, sent, skipped, failed, queued, failedCount, lastError}。
+ */
+async function cloudSyncOnce(opts) {
+  const o = opts || {};
+  const msg = o.msg || $('#cloudMsg');
+  const say = (t) => { if (msg && !o.quiet) msg.textContent = t; };
+  if (!nativePort()) return { ok: false, why: 'noapp', ...(await cloudQueueStats()) };
+  if (cloudBusy) return { ok: false, why: 'busy', ...(await cloudQueueStats()) };
+  cloudBusy = true;
+  let sent = 0, skipped = 0, failed = 0, lastError = '';
+  try {
+    // 队列空就别白连一次网（回前台会频繁触发；没有待传的就不该打扰网盘）
+    if (!(await cloudqAll()).length && !o.force) {
+      return { ok: true, why: 'empty', sent: 0, skipped: 0, failed: 0, ...(await cloudQueueStats()) };
     }
+    const st = await cloudStatus();
+    if (!st || !st.configured) {
+      lastError = '网盘还没授权';
+      return { ok: false, why: 'nocred', sent, skipped, failed, lastError, ...(await cloudQueueStats()) };
+    }
+    const dir = cloudDirOf(st.rootDir);
+    let remote = [];
+    try {
+      remote = (await nativeCall('cloud.list', { dir }, 60000)) || [];
+      // 目录还不存在时百度回错误码、桥抛错：当成空清单，后面 mkdir 会建出来
+    } catch { remote = []; }
+    const remoteSet = new Set((Array.isArray(remote) ? remote : []).map((x) => String(x)));
+    let mkdirDone = false;
+    const ensureRemoteDir = async () => {
+      if (mkdirDone) return;
+      await nativeCall('cloud.mkdir', { path: dir }, 60000);
+      mkdirDone = true;
+    };
+    const queue = await cloudqAll();
+    const due = queue
+      .filter((it) => o.retryFailed || !it.failed)
+      .filter((it) => !it.nextAt || it.nextAt <= Date.now());
+    const mats = await matAll().catch(() => []);
+    const byId = new Map(mats.map((m) => [m.id, m]));
+    for (const it of due) {
+      const m = byId.get(it.id);
+      if (!m) { await cloudqDel(it.id); skipped++; continue; }                 // 材料删了：队列别留着
+      if (!matHasBytes(m)) { await cloudqDel(it.id); skipped++; continue; }    // 只剩元数据（tooBig）：不传
+      const docId = cloudDocId(m.id);
+      const fname = cloudFileName(m, docId);
+      const size = matBytes(m);
+      const remotePath = dir + '/' + fname;
+      say(`上传 ${sent + failed + 1}/${due.length}：${m.name || ''}`);
+      if (remoteSet.has(fname)) {
+        // 云端已经有这份（可能另一台设备传的）：只把清单补进本地记录，不重传
+        await matPut({
+          ...m,
+          cloud: {
+            provider: 'baidu', docId, path: remotePath, name: fname, origName: m.name || '', size,
+            md5: (m.cloud && m.cloud.md5) || '', uploadedAt: (m.cloud && m.cloud.uploadedAt) || Date.now(),
+          },
+        });
+        await cloudqDel(it.id);
+        skipped++;
+        continue;
+      }
+      try {
+        await ensureRemoteDir();
+        const blob = m.blob || (m.images && m.images[0]);
+        const file = await cloudStageBlob(blob, m.name || 'material');
+        const up = await nativeCall('cloud.upload', { file, remote: remotePath }, 900000);
+        await matPut({
+          ...m,
+          cloud: {
+            provider: 'baidu', docId, path: (up && up.path) || remotePath, name: fname,
+            origName: m.name || '', size: (up && up.size) || size, md5: (up && up.md5) || '',
+            uploadedAt: Date.now(),
+          },
+        });
+        remoteSet.add(fname);
+        await cloudqDel(it.id);
+        sent++;
+      } catch (e) {
+        failed++;
+        lastError = errText(e);
+        const tries = (Number(it.tries) || 0) + 1;
+        const waitMin = CLOUD_RETRY_MIN[Math.min(tries - 1, CLOUD_RETRY_MIN.length - 1)];
+        await cloudqPut({
+          ...it, tries, nextAt: Date.now() + waitMin * 60000, lastError,
+          failed: tries >= CLOUD_MAX_TRIES,
+        });
+      }
+    }
+    say(`云盘同步完成：上传 ${sent} · 跳过 ${skipped} · 失败 ${failed}`);
+    return { ok: true, sent, skipped, failed, lastError, ...(await cloudQueueStats()) };
+  } catch (e) {
+    lastError = errText(e);
+    say('云盘同步中断：' + lastError);
+    return { ok: false, why: 'error', sent, skipped, failed, lastError, ...(await cloudQueueStats()) };
+  } finally {
+    cloudBusy = false;
+    const stats = await cloudQueueStats();
+    if (sent || skipped || failed || lastError) {
+      settings.cloudStat = {
+        at: Date.now(), sent, skipped, failed, lastError,
+        queued: stats.queued, failedCount: stats.failed,
+      };
+      try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    }
+    refreshCloudQueueHint();
+    // 有还没到点的失败项：按最近的 nextAt 再叫醒自己（否则用户不操作就永远不再试）
+    try {
+      const pending = (await cloudqAll()).filter((x) => x.nextAt && x.nextAt > Date.now());
+      if (pending.length) {
+        const soonest = Math.min(...pending.map((x) => x.nextAt));
+        cloudSchedule(soonest - Date.now() + 1000);
+      }
+    } catch { /* ignore */ }
   }
-  btn.disabled = false;
-  if (msg) msg.textContent = `备份完成：成功 ${ok} · 跳过 ${skipped} · 失败 ${fail}`;
-  if (fail) toast(`有 ${fail} 个材料没传上去，看控制台/日志`);
 }
+
+/** 设置页/材料页共用的「待上传 N / 失败 M / 上次同步」一行字。 */
+function cloudStatText(stat, stats) {
+  if (!nativePort()) return '自动上传需要 App（浏览器不能直连百度网盘，导入也不会自动传）';
+  const s = stat || {};
+  const st = stats || {};
+  const parts = ['待上传 ' + (st.queued || 0)];
+  if (st.failed) parts.push('失败 ' + st.failed);
+  if (s.at) parts.push('上次同步 ' + fmtWhen(s.at) + (s.sent ? '（传了 ' + s.sent + '）' : ''));
+  if (s.lastError) parts.push('上次错误：' + s.lastError);
+  return parts.join(' · ');
+}
+
+/** 把「待上传/失败」写回设置页那一行（不重绘整页，免得打断正在输入的内容）。 */
+async function refreshCloudQueueHint() {
+  const el = document.getElementById('cloudQueue');
+  if (!el) return;
+  const stats = await cloudQueueStats();
+  el.textContent = cloudStatText(settings.cloudStat, stats);
+}
+
+// ── 云端书库（记录里有 cloud、本机材料库没有的）──────────────
+function cloudOnlyList() {
+  const raw = loadJSON(LS.cloudOnly, []);
+  return Array.isArray(raw) ? raw.filter((x) => x && x.docId && x.path) : [];
+}
+
+function cloudKindOf(name) {
+  const ext = String(name || '').split('.').pop().toLowerCase();
+  if (ext === 'pdf') return 'pdf';
+  if (ext === 'epub') return 'epub';
+  if (ext === 'azw3' || ext === 'azw' || ext === 'mobi') return 'kindle';
+  if (ext === 'docx') return 'docx';
+  if (ext === 'zip') return 'comic';
+  if (/^(png|jpe?g|webp|gif|bmp)$/.test(ext)) return 'image';
+  return 'text';
+}
+
+/** 网盘网页链接（电脑端用这个去下，App 里才有直接下载）。 */
+function baiduPanLink(path) {
+  return 'https://pan.baidu.com/disk/main#/index?category=all&path=' + encodeURIComponent(String(path || ''));
+}
+
+/** 云端书库一行里的大小：整数 KB/MB，别显示一串字节数。 */
+function fmtSizeShort(n) {
+  const b = Number(n) || 0;
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + 'MB';
+  if (b >= 1024) return Math.round(b / 1024) + 'KB';
+  return b + 'B';
+}
+
+/**
+ * 「材料」页底部的云端书库表（P1-6 / P2-10）。
+ * 数据来自同步记录（localStorage 里的 cloudOnly），**不为了列表再连一次网**。
+ * App 里给「下载」；浏览器里只给网盘链接 —— 浏览器不能直连 xpan（没有 CORS 头）。
+ */
+function cloudLibHtml() {
+  const list = cloudOnlyList();
+  const native = !!nativePort();
+  if (!list.length) {
+    return '<h2>云端书库</h2><div class="hint">'
+      + (native
+        ? '云端没有「本机缺」的书 —— 书都在，或者还没同步过。'
+        : '云端书库清单来自同步记录（在 App 里同步过才会出现）。电脑端不能直接下载：'
+          + '点「网盘」去百度网盘下，下完在这里导入，阅读位置照样接上。')
+      + '</div>';
+  }
+  const rows = list.map((x) => {
+    const action = native
+      ? `<button class="btn" data-cloud-dl="${esc(x.docId)}" style="width:auto;padding:4px 10px;font-size:12px">下载</button>`
+      : `<a class="btn ghost" href="${esc(baiduPanLink(x.path))}" target="_blank" rel="noopener"`
+        + ' style="width:auto;padding:4px 10px;font-size:12px">网盘</a>';
+    return `<div class="it"><span>${esc(x.name || '(未命名)')}`
+      + `<small> · ${esc(fmtSizeShort(x.size))} · ${esc(fmtWhen(x.uploadedAt))}</small></span>${action}</div>`;
+  }).join('');
+  const tip = native
+    ? '这些书云端有、这台设备上没有：点「下载」拉回本机（还原原文件名，阅读位置自动接上）。'
+    : '电脑端不能直接下载：点「网盘」去百度网盘下，下完导入即可接上阅读位置。'
+      + '（电脑上手动导入的书不会自动上传 —— 浏览器里没有桥。）';
+  return `<h2>云端书库（${list.length}）</h2>`
+    + `<div class="hint">${tip}</div><div class="list">${rows}</div>`;
+}
+
+/**
+ * 从云端书库下载一本（P1-8）。两段进度分开报（原生下载 / 网页入库），异常不吞。
+ * 入库名字用清单里的 origName —— 位置键是 `名字|大小`，名字错一个字位置就接不上。
+ */
+async function cloudDownload(docId, btn) {
+  if (!nativePort()) return toast('下载要在 App 里做');
+  const list = cloudOnlyList();
+  const entry = list.find((x) => x.docId === docId);
+  if (!entry) return toast('这条云端记录不在了，先同步一次');
+  const msg = $('#cloudMsg');
+  const say = (t) => { if (msg) msg.textContent = t; };
+  if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+  let phase = '从网盘下载';
+  try {
+    say('① 正在从网盘下载：' + entry.name);
+    const got = await nativeCall('cloud.download', { remote: entry.path, name: entry.origName || entry.name }, 900000);
+    if (!got || !got.url) throw new Error('原生没给回本地地址');
+    phase = '写进材料库';
+    say('② 正在写进材料库：' + (got.name || entry.name));
+    const res = await fetch(got.url);
+    if (!res.ok) throw new Error('取回本地文件 HTTP ' + res.status);
+    const blob = await res.blob();
+    if (!blob.size) throw new Error('取回来的文件是空的');
+    const name = entry.origName || got.name || entry.name;
+    const size = blob.size;
+    await matPut({
+      id: name + '|' + size,           // = docKey(name, size)：阅读位置天然接上
+      name, kind: cloudKindOf(name), bytes: size, blob: new Uint8Array(await blob.arrayBuffer()),
+      shelf: true,
+      cloud: {
+        provider: 'baidu', docId: entry.docId, path: entry.path, name: entry.fileName || '',
+        origName: name, size, md5: entry.md5 || '', uploadedAt: entry.uploadedAt || Date.now(),
+      },
+    });
+    nativeCall('clearPending', {}, 3000).catch(() => { /* 清不掉也不影响入库 */ });
+    saveJSON(LS.cloudOnly, list.filter((x) => x.docId !== docId));   // 本机有了，从云端书库摘掉
+    say('已下载到书架：' + name);
+    toast('已下载：' + name);
+    render();
+    return true;
+  } catch (e) {
+    // 两段失败分开说：卡在哪一步用户能自己判断（网盘还是本地入库）
+    say(phase + '失败：' + errText(e));
+    toast(phase + '失败：' + errText(e));
+    return false;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '下载'; }
+  }
+}
+
 
 function renderSettings() {
   view.innerHTML = `
@@ -3170,6 +3525,8 @@ function renderSettings() {
     </div>
 
     <h2>网盘备份（大文件）</h2>
+    <div class="hint">加入书架的书/PDF/漫画只要有文件，就会自动排队传到网盘（<b>差集</b>：云端有的不重传），
+    换台设备在「材料」页底部能看到并下载回来。网页长文只存章节，不传。</div>
     <div class="hint" id="cloudStatus">正在检查…</div>
     <label class="f">百度网盘 AppKey</label>
     <input class="t" id="s-bapp" value="${esc(settings.baiduAppKey || '')}" placeholder="开放平台的应用 AppKey">
@@ -3178,8 +3535,10 @@ function renderSettings() {
     <div class="row" style="margin-top:8px">
       <button class="btn" id="baiduSave">保存凭据</button>
       <button class="btn" id="baiduAuth">授权</button>
-      <button class="btn primary" id="cloudBackupAll">备份书架材料</button>
+      <button class="btn primary" id="cloudSync">同步云盘</button>
+      <button class="btn" id="cloudRetry">重试失败项</button>
     </div>
+    <div class="hint" id="cloudQueue">${esc(cloudStatText(settings.cloudStat))}</div>
     <div class="hint" id="cloudMsg"></div>
     <!-- 授权第二步：百度用 redirect_uri=oob，只把 code 显示在网页上，必须由人粘回来。
          不用 JS 对话框 —— App 的 WebChromeClient 没实现 onJsPrompt，这类调用是 no-op。 -->
@@ -3402,13 +3761,13 @@ function renderSettings() {
   // 网盘：状态 / 凭据 / 授权 / 批量备份（批量层）
   const csEl = $('#cloudStatus');
   if (csEl) {
-    if (!nativePort()) csEl.textContent = '浏览器模式：批量层要在 App 里用';
+    if (!nativePort()) csEl.textContent = '浏览器模式：自动上传/下载要在 App 里做；这里的云端书库清单是只读的';
     else cloudStatus().then((st) => {
       // P2（2026-11-30）：App 预置了百度凭据时，本地两个输入框可以空着，直接授权/备份
       csEl.textContent = !st ? 'App 版本过旧（缺 cloud.* 桥命令）'
         : (st.configured ? '已授权 · 目录 ' + st.rootDir
           : (st.hasCredentials ? '已填凭据，还没授权'
-            : (st.preset ? '已由 App 预置凭据（本地没填），可直接点「授权」或「备份书架材料」'
+            : (st.preset ? '已由 App 预置凭据（本地没填），可直接点「授权」或「同步云盘」'
               : '还没填 AppKey / SecretKey')));
     });
   }
@@ -3462,8 +3821,35 @@ function renderSettings() {
   if (cloudCodeEl) cloudCodeEl.onkeydown = (e) => {
     if (e && (e.key === 'Enter' || e.keyCode === 13)) { e.preventDefault(); submitCloudCode(); }
   };
-  const bBackup = $('#cloudBackupAll');
-  if (bBackup) bBackup.onclick = () => cloudBackupAll(bBackup);
+  const bBackup = $('#cloudSync');
+  if (bBackup) bBackup.onclick = async () => {
+    if (!nativePort()) return toast('同步云盘要在 App 里做');
+    bBackup.disabled = true;
+    try {
+      // 先把「本机有、还没传」的材料全排进队列（差集由 worker 再算一遍），再立刻跑一轮
+      const mats = await matAll();
+      for (const m of mats) { try { await cloudEnqueue(m); } catch { /* 单份入队失败不拦整轮 */ } }
+      await cloudSyncOnce({ msg: $('#cloudMsg') });
+    } finally {
+      bBackup.disabled = false;
+    }
+  };
+  const bRetry = $('#cloudRetry');
+  if (bRetry) bRetry.onclick = async () => {
+    if (!nativePort()) return toast('同步云盘要在 App 里做');
+    bRetry.disabled = true;
+    try {
+      // 手动重试：把 failed 的项放回队伍（tries 归零，否则一进来就被「已失败」挡掉）
+      for (const it of await cloudqAll()) {
+        if (!it.failed) continue;
+        await cloudqPut({ ...it, failed: false, tries: 0, nextAt: 0 });
+      }
+      await cloudSyncOnce({ msg: $('#cloudMsg'), retryFailed: true });
+    } finally {
+      bRetry.disabled = false;
+    }
+  };
+  refreshCloudQueueHint();
   const tkl = $('#toggleKnownList');
   if (tkl) tkl.onclick = () => {
     const box = $('#knownList');
@@ -4082,6 +4468,24 @@ async function syncRecords() {
     const key = d.key || d.docId;
     records[d.docId] = ZSync.recordOf({ doc: d, archive: arc, position: readPositions[key], device: deviceId() });
   }
+  // 云端书库（2026-11-30 P1）：有字节的材料也进记录层，带上 cloud 清单 ——
+  // **不新增云端文件**，复用现有记录层，另一台设备靠它知道「这本云端有」+ 下载后该叫什么名字。
+  let mats = [];
+  try { mats = await matAll(); } catch { mats = []; }
+  for (const m of mats) {
+    if (!matHasBytes(m)) continue;
+    const docId = (m.cloud && m.cloud.docId) || cloudDocId(m.id);
+    records[docId] = ZSync.recordOf({
+      doc: {
+        docId, key: m.id, name: m.name || '', kind: m.kind || '',
+        updatedAt: (m.cloud && m.cloud.uploadedAt) || m.savedAt || 0,
+      },
+      archive: null,
+      position: readPositions[m.id],          // 材料的阅读位置键就是 name|大小
+      device: deviceId(),
+      cloud: m.cloud ? { ...m.cloud, docId, origName: m.cloud.origName || m.name } : null,
+    });
+  }
   // P1（2026-11-30）：复习状态（srs 表）纳入记录级同步。一张卡一条
   // {cardId, due, last_review, state, stability, difficulty, elapsed_days, scheduled_days,
   //  reps, lapses, learning_steps, updatedAt}；
@@ -4129,6 +4533,26 @@ async function syncRecords() {
     }
   }
   if (moved) saveJSON(LS.readpos, readPositions);
+  // 云端书库 = 记录里 cloud 有、本机材料库没有的（P1-6）。存本地清单，材料页直接渲染，
+  // 不为了列表再连一次网；下载完就从清单里摘掉。
+  const localIds = new Set(mats.map((m) => m.id));
+  const cloudOnly = [];
+  for (const [docId, rec] of Object.entries(r.state.records || {})) {
+    if (!rec || rec.deleted || !rec.cloud || !rec.cloud.path) continue;
+    if (localIds.has(rec.key) || localIds.has(docId)) continue;
+    cloudOnly.push({
+      docId,
+      key: rec.key || '',
+      name: rec.cloud.origName || rec.name || '',
+      fileName: rec.cloud.name || '',
+      size: Number(rec.cloud.size) || 0,
+      md5: rec.cloud.md5 || '',
+      path: rec.cloud.path,
+      uploadedAt: Number(rec.cloud.uploadedAt) || 0,
+    });
+  }
+  cloudOnly.sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+  saveJSON(LS.cloudOnly, cloudOnly);
   // 远端 srs 落回本机：updatedAt 新者胜；卡被墓碑删掉时同删 srs。
   if (state.learner && state.learner.ready && r.state && r.state.srs) {
     const remoteDeleted = new Set(r.state.deletedCards || []);
@@ -9286,7 +9710,9 @@ async function collectDiag() {
         + ((est.quota || 0) / 1048576).toFixed(0) + ' MB');
     }
   } catch (e) { L.push('存储：查不到（' + e.message + '）'); }
-  L.push('IndexedDB 材料库：' + await idbProbeDb(matDbName(), 1, 8000));
+  // 版本号必须跟 idbOpen() 一致：拿 1 去 open 一个已经在 3 的库会 VersionError，
+  // 诊断面板会一直报「材料库打不开」——那是假警报（2026-11-30 顺手修，之前一直是 1 vs 2）。
+  L.push('IndexedDB 材料库：' + await idbProbeDb(matDbName(), 3, 8000));
   L.push('IndexedDB 书源库：' + await idbProbeDb(SRC_DB, 1, 8000));
   try {
     const reg = await navigator.serviceWorker.getRegistration();
@@ -10384,6 +10810,14 @@ window.addEventListener('orientationchange', () => setTimeout(() => { if (RDR.pd
 // 工具条上点了按钮就重新计时（正在缩放/翻页时不要自己收掉）
 document.addEventListener('click', (e) => {
   if (RDR.toolsVisible && e.target.closest && e.target.closest('.floating')) scheduleHideTools();
+});
+
+// 云盘触发②（2026-11-30 P0-2）：App 回前台跑一轮差集上传。独立于下面阅读器那条 ——
+// 用户是「读完书退出去」，这时候 state.tab 早就不是 reader 了。
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!nativePort()) return;
+  cloudSchedule(1500);        // 别和首屏抢 IO，1.5 秒后再跑
 });
 
 document.addEventListener('visibilitychange', () => {

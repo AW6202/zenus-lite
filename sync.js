@@ -38,7 +38,24 @@ window.ZSync = (function () {
   }
 
   // ── 一条记录 ──────────────────────────────────────
-  function recordOf({ doc, archive, position, device }) {
+  // cloud（2026-11-30 云端书库）：这一本在百度网盘的清单，{name, origName, size, md5,
+  // uploadedAt, path, docId}。**不新增云端文件**，就挂在记录上 —— 另一台设备靠它知道
+  // 「这本云端有」以及下载后该还原成什么名字（原名错了，阅读位置 name|size 就接不上）。
+  function cleanCloud(c) {
+    if (!c || !c.path) return null;
+    const size = Number(c.size) || 0;
+    return {
+      docId: c.docId || '',
+      name: String(c.name || ''),                       // 云端文件名（docId.ext）
+      origName: String(c.origName || c.name || ''),     // 还原用的原名
+      size,
+      md5: String(c.md5 || ''),
+      uploadedAt: Number(c.uploadedAt || c.at) || 0,
+      path: String(c.path),
+    };
+  }
+
+  function recordOf({ doc, archive, position, device, cloud }) {
     const fp = (doc && doc.fingerprint) || {};
     const cov = (archive && archive.coverage) || {};
     return {
@@ -46,6 +63,7 @@ window.ZSync = (function () {
       key: doc.key || doc.docId,          // 阅读位置在 readPositions 里的键
       name: doc.name || '',
       kind: doc.kind || '',
+      cloud: cleanCloud(cloud),
       fingerprint: { fileHash: fp.fileHash || '', convVersion: fp.convVersion || '', promptVersion: fp.promptVersion || '' },
       archive: archive ? {
         id: archive.id,
@@ -107,9 +125,19 @@ window.ZSync = (function () {
     return {
       ...newer,
       position,
+      // 云端清单按 uploadedAt 比（谁传得新听谁的）；一边没有就留住另一边 ——
+      // 否则「B 设备没传过书、先同步一次」就能把 A 的清单抹掉，云端书库会凭空消失。
+      cloud: pickCloud(a.cloud, b.cloud),
       history: unionHistory(a.history, b.history),
       updatedAt: Math.max(a.updatedAt || 0, b.updatedAt || 0),
     };
+  }
+
+  /** 两份记录里的云端清单：uploadedAt 新者胜；只有一边有就用那一边；都没有 = null。 */
+  function pickCloud(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    return (Number(b.uploadedAt) || 0) > (Number(a.uploadedAt) || 0) ? b : a;
   }
 
   // 两份设备状态的合并

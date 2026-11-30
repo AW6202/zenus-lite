@@ -122,8 +122,9 @@ const FIXTURE = `
     process.exit(2);
   }
   fs.mkdirSync(TMP, { recursive: true });
-  const prof = path.join(TMP, 'prof');
-  fs.rmSync(prof, { recursive: true, force: true });
+  // 每次跑用**全新**的 profile 目录，不去递归删旧的：旧 profile 有几百个文件，
+  // 删除会撞上环境的批量删除阈值（safe-delete），整份测试在启动阶段就崩（与 smoke.js 同一处理）。
+  const prof = path.join(TMP, 'prof-' + process.pid + '-' + Date.now());
   const srv = await serve();
   const base = 'http://127.0.0.1:' + PORT;
   let cdp = null;
@@ -366,6 +367,37 @@ const FIXTURE = `
     `);
     check('不同使用者的云端目录互不可见（p-bob 看不到 p-alice 的书）',
       sep.bobSeesAlice === false && sep.bobPath === 'p-bob/dev-a.json', sep);
+
+    // ── 12.（2026-11-30 云端书库）cloud 清单随记录往返 ──
+    const cloudRec = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const matDoc = { docId: 'm1a2b3c4', key: '我的书.pdf|4096', name: '我的书.pdf', kind: 'pdf', updatedAt: 500 };
+      const cl = { provider: 'baidu', docId: 'm1a2b3c4', name: 'm1a2b3c4.pdf', origName: '我的书.pdf',
+        size: 4096, md5: 'abc123', uploadedAt: 900, path: '/apps/Aegis/zenus/p-alice/books/m1a2b3c4.pdf' };
+      const recA = { 'm1a2b3c4': ZSync.recordOf({ doc: matDoc, archive: null, position: pos(30, 3, 'dev-a'), device: 'dev-a', cloud: cl }) };
+      const ra = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: recA, now: 1000 });
+      // 另一台设备：本机什么都没有（新装），只该拿到云端清单
+      const rb = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-b', records: {}, now: 1100 });
+      const got = rb.state.records['m1a2b3c4'] || {};
+      // A 端把清单「降级」（uploadedAt 更旧、md5 不同）再推：不该顶掉已上传的那份
+      const stale = { 'm1a2b3c4': ZSync.recordOf({ doc: matDoc, archive: null, position: null, device: 'dev-a',
+        cloud: { ...cl, uploadedAt: 100, md5: 'old', size: 1 } }) };
+      const ra2 = await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: stale, now: 1200 });
+      const kept = (ra2.state.records['m1a2b3c4'] || {}).cloud || {};
+      return {
+        bHasCloud: !!(got.cloud && got.cloud.path && got.cloud.origName === '我的书.pdf'
+          && got.cloud.size === 4096 && got.cloud.md5 === 'abc123'),
+        bKey: got.key, bPos: got.position && got.position.ch,
+        keptMd5: kept.md5, keptSize: kept.size,
+        aUploaded: Object.keys(ra.state.records).length,
+      };
+    `);
+    check('cloud 清单随记录往返：B 设备读到原名/大小/md5/路径（能照着还原）',
+      cloudRec.bHasCloud === true && cloudRec.bKey === '我的书.pdf|4096'
+      && cloudRec.bPos === 3 && cloudRec.aUploaded === 1, cloudRec);
+    check('cloud 清单按 uploadedAt 比：旧的清单推上来不顶掉已上传的那份',
+      cloudRec.keptMd5 === 'abc123' && cloudRec.keptSize === 4096, cloudRec);
+
 
     console.log('');
   } catch (err) {

@@ -30,7 +30,7 @@ window.ZConv = (function () {
   // app.js 注入 window.__zenusMatDbName()；单独加载本文件（测试）时退回旧名。
   const dbName = () => (typeof window !== 'undefined' && window.__zenusMatDbName)
     ? window.__zenusMatDbName() : DB_NAME;
-  const DB_VER = 2;
+  const DB_VER = 3;
   const S_MAT = 'materials';               // 旧的正文缓存（app.js 写）
   const S_DOC = 'documents';               // 文档身份：一份文件一条
   const S_ARC = 'archives';                // 档案版本：每次转换一条
@@ -107,6 +107,10 @@ window.ZConv = (function () {
         if (!db.objectStoreNames.contains(S_ARC)) {
           const a = db.createObjectStore(S_ARC, { keyPath: 'id' });
           a.createIndex('docId', 'docId', { unique: false });
+        }
+        // v3：云端书库的差集上传队列（app.js 的 idbOpen 也建；两边版本号必须一致，否则 VersionError）
+        if (!db.objectStoreNames.contains('cloudq')) {
+          db.createObjectStore('cloudq', { keyPath: 'id' });
         }
       };
       req.onsuccess = () => {

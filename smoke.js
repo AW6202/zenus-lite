@@ -2899,6 +2899,116 @@ class CDP {
       cloud1.promptUsed === 0 && cloud1.rowShown === true && cloud1.authCalled === true
         && cloud1.code === 'ABC-123' && /openapi\.baidu\.com/.test(cloud1.opened), cloud1);
 
+    // ── 云端书库（2026-11-30 任务单 P0/P1）────────────────────
+    // 假桥：只回 cloud.* / 暂存三条，其余给空对象。断言「排队两次只传一次」靠 uploads 计数。
+    const cq1 = await probe('云端书库 · 差集上传', `
+      const cbs = [];
+      let uploads = 0, mkdirs = 0;
+      const respond = (m) => {
+        const a = m.args || {};
+        switch (m.cmd) {
+          case 'cloud.status': return { configured: true, hasCredentials: true, preset: false, rootDir: '/apps/Aegis/zenus' };
+          case 'cloud.list': return [];
+          case 'cloud.mkdir': mkdirs++; return { ok: true };
+          case 'cloud.stage.begin': return { id: 'stage-1' };
+          case 'cloud.stage.chunk': return { bytes: 0 };
+          case 'cloud.stage.end': return { file: 'C:/tmp/stage.bin' };
+          case 'cloud.upload': uploads++; return { path: a.remote, size: 10, md5: 'md5-' + uploads };
+          // 下载：原生下完挂到本地 127.0.0.1 服务上，网页 fetch 取字节。这里用冒烟服务器上的文件冒充。
+          case 'cloud.download': return { name: a.name, mime: 'application/pdf', url: '${base}smoke.epub', size: 0 };
+          case 'clearPending': return { ok: true };
+          default: return {};
+        }
+      };
+      window.zenus = {
+        postMessage(raw) {
+          const m = JSON.parse(raw);
+          const data = respond(m);
+          cbs.forEach((cb) => cb({ data: JSON.stringify({ id: m.id, ok: true, data }) }));
+        },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); },
+      };
+      CTRL = null;
+      clearTimeout(cloudTimer); cloudTimer = null;      // 别让 60s 防抖在后面的用例里突然跑起来
+      const mat = { id: 'smoke-cloud.pdf|10', name: 'smoke-cloud.pdf', kind: 'pdf', bytes: 10, blob: new Uint8Array(10) };
+      await matPut(mat);
+      await matPut(mat);                                 // 同一份材料再落一次库
+      const q1 = await cloudqAll();
+      await cloudSyncOnce({ force: true });
+      const q2 = await cloudqAll();
+      const rec = await matGet(mat.id);
+      const r2 = await cloudSyncOnce({ force: true });    // 队列空了再跑一轮
+      clearTimeout(cloudTimer); cloudTimer = null;
+      const cloud = (rec && rec.cloud) || {};
+      return {
+        queuedBefore: q1.length, mkdirs, uploads, queuedAfter: q2.length,
+        uploadsAfterSecond: uploads, secondWhy: r2.why,
+        remote: cloud.path || '', docId: cloud.docId || '', origName: cloud.origName || '',
+        size: cloud.size, personDir: '/' + currentPersonId() + '/books/',
+      };
+    `);
+    check('云端书库 ① 同一材料排队两次只上传一次（幂等：队列按材料 id 去重）',
+      cq1.queuedBefore === 1 && cq1.uploads === 1 && cq1.queuedAfter === 0
+        && cq1.uploadsAfterSecond === 1, cq1);
+    check('云端书库 ①b 上传走 docId 文件名 + 按人目录，清单写回材料（原名留着还原）',
+      /^m[0-9a-f]{16}$/.test(cq1.docId) && cq1.remote === '/apps/Aegis/zenus' + cq1.personDir + cq1.docId + '.pdf'
+        && cq1.origName === 'smoke-cloud.pdf' && cq1.size === 10 && cq1.mkdirs === 1, cq1);
+
+    const cq2 = await probe('云端书库 · 待上传可见', `
+      await matPut({ id: 'smoke-cloud2.pdf|20', name: 'smoke-cloud2.pdf', kind: 'pdf', bytes: 20, blob: new Uint8Array(20) });
+      clearTimeout(cloudTimer); cloudTimer = null;
+      state.tab = 'settings'; renderSettings();
+      await refreshCloudQueueHint();
+      const hint = (document.getElementById('cloudQueue') || {}).textContent || '';
+      return { stats: await cloudQueueStats(), hint };
+    `);
+    check('云端书库 ② 本地有云端无 → 进待上传队列，设置页显示「待上传 N」（不静默跳过）',
+      cq2.stats.queued === 1 && cq2.stats.failed === 0 && /待上传 1/.test(cq2.hint || ''), cq2);
+
+    const cq3 = await probe('云端书库 · 列表与下载', `
+      const docId = 'mdeadbeefdeadbeef';
+      const path = '/apps/Aegis/zenus/' + currentPersonId() + '/books/' + docId + '.pdf';
+      // 「云端有本地无」= 同步记录算出来的结果，这里直接摆进 LS 验渲染 + 下载
+      saveJSON(LS.cloudOnly, [{ docId, key: '我的书.pdf|999', name: '我的书.pdf', fileName: docId + '.pdf',
+        size: 999, md5: 'abc', path, uploadedAt: 1764556800000 }]);
+      state.tab = 'shelf';
+      await renderShelfTab();
+      const rows = Array.from(document.querySelectorAll('[data-cloud-dl]')).map((b) => b.dataset.cloudDl);
+      const head = (view.textContent || '').match(/云端书库（(\\d+)）/);
+      const btn = document.querySelector('[data-cloud-dl="' + docId + '"]');
+      if (btn) btn.click();
+      await new Promise((r) => setTimeout(r, 1500));
+      const all = await matAll();
+      const got = all.find((m) => m.name === '我的书.pdf');
+      const bytes = got ? (got.blob ? got.blob.byteLength : got.bytes) : 0;
+      return {
+        rows, head: head ? head[1] : '',
+        gotId: got && got.id, bytes,
+        keyMatches: !!got && got.id === ('我的书.pdf|' + bytes),   // = docKey(name,size)
+        cloudOnlyAfter: cloudOnlyList().length,
+        cloudPath: got && got.cloud && got.cloud.path,
+        person: currentPersonId(),
+      };
+    `);
+    check('云端书库 ③ 云端有本地无 → 出现在材料页底部那张表，点「下载」入库',
+      Array.isArray(cq3.rows) && cq3.rows.length === 1 && cq3.head === '1' && cq3.gotId === '我的书.pdf|' + cq3.bytes, cq3);
+    check('云端书库 ③b 下载后还原原文件名 → 材料 id 就是 docKey(名字|大小)，阅读位置接得上',
+      cq3.keyMatches === true && cq3.bytes > 0
+        && cq3.cloudPath === '/apps/Aegis/zenus/' + cq3.person + '/books/mdeadbeefdeadbeef.pdf'
+        && cq3.cloudOnlyAfter === 0, cq3);
+
+    // 收尾：删掉本轮造的材料，别把后面的检查留在脏库里
+    await probe('云端书库 · 收尾', `
+      for (const m of await matAll()) {
+        if (/^smoke-cloud/.test(String(m.id)) || m.name === '我的书.pdf') await matDelete(m.id);
+      }
+      for (const it of await cloudqAll()) await cloudqDel(it.id);
+      saveJSON(LS.cloudOnly, []);
+      clearTimeout(cloudTimer); cloudTimer = null;
+      window.zenus = undefined; CTRL = null;
+      return { left: (await matAll()).filter((m) => /^smoke-cloud/.test(String(m.id))).length };
+    `);
+
     // 冷启动记住上次的人：切到 B → 重新导航（同一 profile，localStorage 还在）→ 应该还在 B
     await probe('家庭账户 · 冷启动前置', `
       if (currentPersonId() !== window.__famIdB) await switchPerson(window.__famIdB);
@@ -2914,6 +3024,33 @@ class CDP {
       fam4.person === fam2.idB && fam4.db === 'zenus_learner__' + fam4.person && fam4.inPeople === true, fam4);
     // 收尾切回 p-main，别把后续检查留在 B 的空库上
     await cdp.eval('return await switchPerson("p-main");');
+
+    // ── 云端书库 ④（任务单 §3 #7）：浏览器模式 ──
+    // 浏览器没有桥：不许建上传队列，云端书库只给网盘链接、不给下载按钮。
+    const cq4 = await cdp.eval(`
+      if (nativePort()) return { skipped: 'still-in-app' };
+      await matPut({ id: 'smoke-cloud3.pdf|30', name: 'smoke-cloud3.pdf', kind: 'pdf', bytes: 30, blob: new Uint8Array(30) });
+      const after = (await cloudqAll()).length;
+      const docId = 'mfeedfacefeedface';
+      saveJSON(LS.cloudOnly, [{ docId, key: '电脑看的书.pdf|123', name: '电脑看的书.pdf', fileName: docId + '.pdf',
+        size: 123, md5: '', path: '/apps/Aegis/zenus/p-main/books/' + docId + '.pdf', uploadedAt: 1764556800000 }]);
+      state.tab = 'shelf';
+      await renderShelfTab();
+      const dl = document.querySelectorAll('[data-cloud-dl]').length;
+      const links = Array.from(view.querySelectorAll('a'))
+        .map((a) => a.getAttribute('href') || '').filter((h) => h.indexOf('pan.baidu.com') >= 0);
+      const txt = view.textContent || '';
+      const hint = cloudStatText(null, { queued: 1 });
+      await matDelete('smoke-cloud3.pdf|30');
+      saveJSON(LS.cloudOnly, []);
+      return { after, dl, links, tip: /电脑端不能直接下载/.test(txt), hint,
+        link: links[0] || '' };
+    `);
+    check('云端书库 ④ 浏览器里不建上传队列，且明说「自动上传需要 App」',
+      cq4.after === 0 && /自动上传需要 App/.test(cq4.hint || ''), cq4);
+    check('云端书库 ④b 电脑端云端书库：只给网盘链接、不给下载按钮，并写清不能直接下',
+      cq4.dl === 0 && cq4.links.length === 1 && cq4.tip === true
+        && /pan\.baidu\.com\/disk\/main#\/index\?category=all&path=/.test(cq4.link || ''), cq4);
   } finally {
     cdp.close();
     srv.close();
