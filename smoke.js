@@ -2612,6 +2612,158 @@ class CDP {
     check('家庭账户 ④ 设置页使用者下拉 + 新增/重命名按钮，下拉切换走通',
       fam3.isSelect && fam3.hasAdd && fam3.hasRename && fam3.uiSwitched === true, fam3);
 
+    // 必修 1 的负向用例：Aegis 的 WebChromeClient 没实现 onJsPrompt，window.prompt 直接返回
+    // null。把 prompt 换成「记录调用 + 返回 null」后，新增/重命名仍必须走完（内联输入）。
+    const fam5 = await probe('家庭账户 · 内联新增/重命名', `
+      renderSettings();
+      let promptUsed = 0;
+      const savedPrompt = window.prompt;
+      window.prompt = () => { promptUsed++; return null; };
+      // 新增
+      document.getElementById('personAdd').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const rowVisible = document.getElementById('personEditRow').style.display !== 'none';
+      const input = document.getElementById('personName');
+      const hadInput = !!input;
+      input.value = '小明';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 2500));
+      const created = (settings.people || []).find((p) => p && p.name === '小明') || null;
+      const createdId = created && created.id;
+      const switched = !!createdId && currentPersonId() === createdId;
+      const dbFollowed = !!createdId && learnDbName() === 'zenus_learner__' + createdId;
+      // 重命名：也走内联，只改显示名
+      document.getElementById('personRename').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const renameRow = document.getElementById('personEditRow').style.display !== 'none';
+      const prefill = document.getElementById('personName').value;
+      document.getElementById('personName').value = '小明2';
+      document.getElementById('personOk').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const after = (settings.people || []).find((p) => p && p.id === createdId) || null;
+      window.prompt = savedPrompt;
+      return { promptUsed, rowVisible, hadInput, createdId, switched, dbFollowed,
+        renameRow, prefill, renamed: after && after.name, idStable: !!after && after.id === createdId };
+    `);
+    check('家庭账户 ⑥ window.prompt 被换成 () => null 时，新增使用者仍能完成（内联输入，不依赖 JS 对话框）',
+      fam5.promptUsed === 0 && fam5.rowVisible === true && fam5.hadInput === true
+        && !!fam5.createdId && fam5.createdId !== 'p-' && fam5.switched === true
+        && fam5.dbFollowed === true, fam5);
+    check('家庭账户 ⑦ 重命名也走内联输入，预填当前名、只改显示名（id 不动）',
+      fam5.renameRow === true && fam5.prefill === '小明'
+        && fam5.renamed === '小明2' && fam5.idStable === true, fam5);
+
+    // 建议 4 的负向用例：中文/纯符号名字洗完是空串，旧代码会得到空壳 id 'p-'
+    const fam6 = await probe('家庭账户 · id 生成', `
+      return {
+        cn: personIdFromName('爸爸'), cnAgain: personIdFromName('爸爸'),
+        sym: personIdFromName('!!!'), blank: personIdFromName('   '),
+        ascii: personIdFromName('Alice B'),
+      };
+    `);
+    check('家庭账户 ⑧ 中文/纯符号名字不会得到空壳 id p-，且同一名字 id 稳定',
+      fam6.cn && fam6.cn !== 'p-' && fam6.cn === fam6.cnAgain
+        && fam6.sym && fam6.sym !== 'p-' && fam6.blank && fam6.blank !== 'p-'
+        && fam6.ascii === 'p-alice_b', fam6);
+
+    // 必修 2 的负向用例：旧整库搬迁失败时不许写 familyDbCopiedAt（旧代码无条件写 → 永久跳过）
+    const fam7 = await probe('家庭账户 · 搬迁失败不钉死', `
+      const saved = window.idbReadWholeRaw;
+      const savedAt = settings.familyDbCopiedAt;
+      const savedErr = settings.familyDbCopyError;
+      delete settings.familyDbCopiedAt;
+      delete settings.familyDbCopyError;
+      // A) 读旧库抛错（模拟 IDB 被占用/超时）
+      window.idbReadWholeRaw = async () => { throw new Error('模拟 IDB 超时'); };
+      const aOk = await migrateOldPersonDbs();
+      const aMarked = !!settings.familyDbCopiedAt;
+      const aErr = String(settings.familyDbCopyError || '');
+      renderSettings();
+      const shownInSettings = !!document.getElementById('familyDbErr')
+        && /模拟 IDB 超时/.test(document.getElementById('familyDbErr').textContent);
+      // B) 旧库确实不存在（null）→ 这才允许写标记
+      window.idbReadWholeRaw = async () => null;
+      const bOk = await migrateOldPersonDbs();
+      const bMarked = !!settings.familyDbCopiedAt;
+      const bErrCleared = !settings.familyDbCopyError;
+      window.idbReadWholeRaw = saved;
+      settings.familyDbCopiedAt = savedAt || settings.familyDbCopiedAt;
+      if (savedErr) settings.familyDbCopyError = savedErr;
+      saveJSON(LS.settings, settings);
+      return { aOk, aMarked, aErr, shownInSettings, bOk, bMarked, bErrCleared };
+    `);
+    check('家庭账户 ⑨ 旧整库搬迁失败不写 familyDbCopiedAt、错误进设置页，下次还能重试',
+      fam7.aOk === false && fam7.aMarked === false && /迁移失败/.test(fam7.aErr)
+        && fam7.shownInSettings === true && fam7.bOk === true
+        && fam7.bMarked === true && fam7.bErrCleared === true, fam7);
+
+    // 必修 3 的负向用例：旧 devices/ 回填抛错时不许写 devicesMigratedAt（否则永远不再回填）
+    // 顺带验建议 5：srs 载荷必须带 state / learning_steps / last_review（缺了远端会退回 New）
+    const fam8 = await probe('家庭账户 · devices 回填', `
+      const savedGh = window.ghGet, savedPut = window.ghPut, savedZS = window.ZSync;
+      const savedTok = settings.syncToken, savedAt = settings.devicesMigratedAt;
+      const savedErr = settings.devicesBackfillError;
+      settings.syncToken = 'smoke-fake-token';
+      // 先在当前人库里放一条「非 New 且在学习步中」的 srs，用来抓同步载荷
+      await idbPut('srs', { cardId: 'smoke-srs-fields', due: 1, state: 2, stability: 1, difficulty: 5,
+        elapsed_days: 0, scheduled_days: 1, reps: 3, lapses: 1, learning_steps: 2,
+        last_review: 12345, updatedAt: 1 });
+      let captured = null;
+      window.ZSync = Object.create(savedZS);
+      window.ZSync.syncNow = async (deps) => {
+        captured = (deps.srs || {})['smoke-srs-fields'] || null;
+        return { state: { records: {}, srs: {} }, tombstones: [], devices: [] };
+      };
+      window.ghPut = async () => ({});
+      // A) 网络错误 → 不写标记，错误可见
+      window.ghGet = async () => { throw new Error('模拟 401'); };
+      delete settings.devicesMigratedAt;
+      delete settings.devicesBackfillError;
+      const aRet = await syncNow({ quiet: true });
+      const aMarked = !!settings.devicesMigratedAt;
+      const aErr = String(settings.devicesBackfillError || '');
+      // B) 旧目录 404（null）→ 这才写标记，并清掉上次的错误
+      window.ghGet = async () => null;
+      const bRet = await syncNow({ quiet: true });
+      const bMarked = !!settings.devicesMigratedAt;
+      const bErrCleared = !settings.devicesBackfillError;
+      window.ghGet = savedGh; window.ghPut = savedPut; window.ZSync = savedZS;
+      settings.syncToken = savedTok;
+      settings.devicesMigratedAt = savedAt || settings.devicesMigratedAt;
+      if (savedErr) settings.devicesBackfillError = savedErr; else delete settings.devicesBackfillError;
+      settings.syncError = '';
+      saveJSON(LS.settings, settings);
+      return { aRet, aMarked, aErr, bRet, bMarked, bErrCleared,
+        srsState: captured && captured.state, srsSteps: captured && captured.learning_steps,
+        srsLast: captured && captured.last_review };
+    `);
+    check('家庭账户 ⑩ 旧 devices/ 回填失败不写 devicesMigratedAt，404 才算搬完',
+      fam8.aRet === null && fam8.aMarked === false && /回填失败/.test(fam8.aErr)
+        && fam8.bMarked === true && fam8.bErrCleared === true, fam8);
+    check('家庭账户 ⑪ srs 同步载荷带 state / learning_steps / last_review（不是半条）',
+      fam8.srsState === 2 && fam8.srsSteps === 2 && fam8.srsLast === 12345, fam8);
+
+    // 建议 6 的负向用例：databases() 不可用时不许把不存在的旧库凭空建出来（留垃圾库）
+    const fam9 = await probe('家庭账户 · 探测不建库', `
+      const ghost = 'zenus_ghost_' + Date.now();
+      const realDbs = indexedDB.databases;
+      let listable = !!realDbs;
+      try { Object.defineProperty(indexedDB, 'databases', { value: undefined, configurable: true }); }
+      catch { listable = false; }
+      let rows = 'n/a';
+      try { rows = await idbReadWholeRaw(ghost, ['cards', 'srs']); } catch (e) { rows = 'threw:' + e.message; }
+      try { delete indexedDB.databases; } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 400));
+      let exists = null;
+      if (realDbs) {
+        try { exists = (await realDbs.call(indexedDB)).some((d) => d && d.name === ghost); }
+        catch { exists = null; }
+      }
+      return { listable, rows, exists };
+    `);
+    check('家庭账户 ⑫ 旧库不存在时探测返回 null，且不留下凭空建出来的空库',
+      fam9.rows === null && fam9.exists !== true, fam9);
+
     // 冷启动记住上次的人：切到 B → 重新导航（同一 profile，localStorage 还在）→ 应该还在 B
     await probe('家庭账户 · 冷启动前置', `
       if (currentPersonId() !== window.__famIdB) await switchPerson(window.__famIdB);

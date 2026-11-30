@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-11-30.1';
+const BUILD = '2026-11-30.2';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -22,18 +22,26 @@ function currentPerson() {
   return (settings.people || []).find((p) => p && p.id === __personId) || { id: __personId, name: __personId };
 }
 
-// id 只由 ASCII 组成：优先 safeName 变形，撞了（或中文洗成空）就用 p- + 6 位随机
-function newPersonId(name) {
+// id 只由 ASCII 组成：优先 safeName 变形；洗完为空（纯中文/符号）就用名字短哈希，
+// 确定性（重启不乱跳、不依赖 settings 是否写成功），绝不留空壳 'p-'。
+function personIdFromName(name) {
   const base = String(name || '').trim().replace(/[^A-Za-z0-9_.-]+/g, '_')
     .replace(/^_+|_+$/g, '').toLowerCase().slice(0, 24);
+  if (base) return 'p-' + base;
+  let h = 0;
+  const s = String(name || '');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return 'p-u' + h.toString(36).slice(0, 6);
+}
+
+// 撞名就加随机后缀（同一个人名建第二次时用）
+function newPersonId(name) {
   const taken = new Set(((typeof settings !== 'undefined' && settings.people) || []).map((p) => p && p.id));
-  if (base) {
-    const id = 'p-' + base;
-    if (!taken.has(id)) return id;
-  }
-  let id;
-  do { id = 'p-' + Math.random().toString(36).slice(2, 8); } while (taken.has(id));
-  return id;
+  const id = personIdFromName(name);
+  if (!taken.has(id) && id !== 'p-') return id;
+  let alt;
+  do { alt = id + '-' + Math.random().toString(36).slice(2, 6); } while (taken.has(alt));
+  return alt;
 }
 
 // sync.js 里那份 safeName 的同款语义（sync.js 不保证先加载，这里自持一份）
@@ -52,8 +60,10 @@ function ensurePeople() {
     return s;
   }
   const legacy = String((s && s.syncPerson) || '').trim();
+  // 建议 4：旧 syncPerson 是中文时 personSafeName 只留 '_'，洗空 → 会得到空壳 id 'p-'。
+  // 统一走 personIdFromName（洗空 → p-u<短哈希>）。
   const person = legacy
-    ? { id: (personSafeName(legacy) && 'p-' + personSafeName(legacy).toLowerCase().replace(/^_+|_+$/g, '').slice(0, 24)) || 'p-main', name: legacy }
+    ? { id: personIdFromName(legacy), name: legacy }
     : { id: 'p-main', name: '我' };
   const people = [person];
   s.people = people;
@@ -751,48 +761,67 @@ async function migrateLearner() {
 // 只做一次：新库 meta 写 family-migration + 设备级 settings 写 familyDbCopiedAt。
 // 旧库不删；旧 localStorage 裸键作为只读快照保留，7 天后由 cleanupPeopleSnapshot() 清
 // （LEARN_KEEP_DAYS 同款口径）。
+// 读旧库整库快照。返回 null = 旧库确实不存在（没什么可搬）；
+// 抛异常 = 读失败（被占用/超时/权限）——调用方必须当成「没搬成」，不许写迁移标记。
 function idbReadWholeRaw(dbName, stores) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') return resolve(null);
     const probe = async () => {
       // databases() 可用时先查存在性，避免 open() 把不存在的旧库凭空建出来
       if (indexedDB.databases) {
         try {
           const list = await indexedDB.databases();
-          if (!Array.isArray(list) || !list.some((d) => d && d.name === dbName)) return null;
-        } catch { /* 列不出来就照旧探测 */ }
+          if (Array.isArray(list) && !list.some((d) => d && d.name === dbName)) return { db: null };
+        } catch { /* 列不出来就退到 open 探测，靠 created 标记收拾凭空建的库 */ }
       }
-      return new Promise((res) => {
+      return await new Promise((res, rej) => {
+        let created = false;
         const req = indexedDB.open(dbName);
-        req.onsuccess = () => res(req.result);
-        req.onerror = () => res(null);
-        req.onblocked = () => res(null);
+        req.onupgradeneeded = () => { created = true; };   // 不存在 → 被建了个空库
+        req.onsuccess = () => res({ db: req.result, created });
+        req.onerror = () => rej(req.error || new Error('打开旧库失败：' + dbName));
+        req.onblocked = () => rej(new Error('旧库被占用：' + dbName));
       });
     };
-    probe().then(async (db) => {
+    probe().then(async ({ db, created }) => {
       if (!db) return resolve(null);
+      // 凭空建出来的空库：读不到东西就立刻删掉，绝不给用户留垃圾库
+      const dropIfCreated = () => {
+        if (!created) return;
+        try { indexedDB.deleteDatabase(dbName); } catch { /* ignore */ }
+      };
       try {
         const present = stores.filter((s) => db.objectStoreNames.contains(s));
-        if (!present.length) { try { db.close(); } catch { /* ignore */ } return resolve(null); }
+        if (!present.length) {
+          try { db.close(); } catch { /* ignore */ }
+          dropIfCreated();
+          return resolve(null);
+        }
         const out = [];
         for (const s of present) {
           const rows = await new Promise((res, rej) => {
             const q = db.transaction(s, 'readonly').objectStore(s).getAll();
             q.onsuccess = () => res(q.result || []);
-            q.onerror = () => rej(q.error);
+            q.onerror = () => rej(q.error || new Error('读旧库表失败：' + s));
           });
           for (const r of rows) out.push([s, r]);
         }
         try { db.close(); } catch { /* ignore */ }
         resolve(out);
-      } catch { try { db.close(); } catch { /* ignore */ } resolve(null); }
-    });
+      } catch (err) {
+        try { db.close(); } catch { /* ignore */ }
+        dropIfCreated();
+        reject(err);
+      }
+    }, reject);
   });
 }
 
 async function migrateOldPersonDbs() {
-  if (!settings.peopleMigratedAt || settings.familyDbCopiedAt) return;
+  if (!settings.peopleMigratedAt || settings.familyDbCopiedAt) return false;
   let copiedLearner = 0, copiedMat = 0;
+  const errs = [];
+  const emsg = (err) => String((err && err.message) || err);
   // 旧学习者库：整库拷（含 meta.migration → migrateLearner() 会识别成已迁移，直接用拷来的数据）
   try {
     const rows = await idbReadWholeRaw(LEARN_DB_BASE, LEARN_STORES);
@@ -801,7 +830,7 @@ async function migrateOldPersonDbs() {
       copiedLearner = rows.length;
     }
   } catch (err) {
-    state.learner.warn = '旧学习者库迁移失败：' + String(err && err.message || err);
+    errs.push('旧学习者库迁移失败：' + emsg(err));
   }
   // 旧材料库：materials/documents/archives 三个 store，经 idbOpen() 建好 schema（含索引）再写
   try {
@@ -820,8 +849,17 @@ async function migrateOldPersonDbs() {
       } finally { db.close(); }
     }
   } catch (err) {
-    state.learner.warn = (state.learner.warn ? state.learner.warn + '；' : '') + '旧材料库迁移失败：' + String(err && err.message || err);
+    errs.push('旧材料库迁移失败：' + emsg(err));
   }
+  // 只有真的搬完（或旧库确实不存在）才写标记；失败留错误、下次启动重试。
+  // 半途失败也不会写脏数据：put 是幂等的（同 key 覆盖），重试等于再做一遍。
+  if (errs.length) {
+    settings.familyDbCopyError = errs.join('；');
+    state.learner.warn = errs.join('；');
+    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    return false;
+  }
+  delete settings.familyDbCopyError;
   settings.familyDbCopiedAt = Date.now();
   try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
   try {
@@ -830,6 +868,7 @@ async function migrateOldPersonDbs() {
       from: [LEARN_DB_BASE, MAT_DB_BASE], copied: { learner: copiedLearner, mat: copiedMat },
     });
   } catch { /* 标记写不进去也不阻断（familyDbCopiedAt 已经挡住重跑） */ }
+  return true;
 }
 
 // ── 家庭账户 · 切换使用者（P0-5）─────────────────────
@@ -884,7 +923,8 @@ async function switchPerson(id) {
   return true;
 }
 
-async function persistCardOverride(card, extra) {  if (!state.learner.ready) return false;
+async function persistCardOverride(card, extra) {
+  if (!state.learner.ready) return false;
   const row = {
     id: card.id, __override: true, type: cardType(card), front: card.front,
     back: card.back || '', hint: card.hint || '', explain: card.explain || '',
@@ -3093,7 +3133,17 @@ function renderSettings() {
       <button class="btn" id="personAdd">新增使用者</button>
       <button class="btn" id="personRename">重命名</button>
     </div>
+    <!-- 内联输入，不用 window.prompt：Aegis 的 WebChromeClient 没实现 onJsPrompt，
+         prompt() 会静默返回 null（点了没反应）。回车与「确定」等价。 -->
+    <div class="row" id="personEditRow" style="display:none;margin-top:8px">
+      <input class="t" id="personName" style="flex:1 1 auto;min-width:0" placeholder="显示名字（可中文）">
+      <button class="btn primary" id="personOk">确定</button>
+      <button class="btn ghost" id="personCancel">取消</button>
+    </div>
     <div class="hint" id="personMsg"></div>
+    ${settings.familyDbCopyError ? `<div class="hint" id="familyDbErr" style="color:#b00">旧数据迁移未完成：${esc(settings.familyDbCopyError)}<br>
+      每次启动会自动重试；也可以点下面「重试迁移」立刻再试一次（旧库不动，失败了不会更糟）。</div>
+    <div class="row" style="margin-top:8px"><button class="btn" id="familyRetry">重试迁移</button></div>` : ''}
 
     <h2>跨设备同步</h2>
     <div class="hint">私有仓库 ${esc(settings.syncRepo)}；本机设备号 ${esc(deviceId())}。
@@ -3107,12 +3157,14 @@ function renderSettings() {
     <input class="t" id="s-repo" value="${esc(settings.syncRepo)}">
     <div class="hint" id="syncAge" style="margin-top:8px"></div>
     <div class="hint" id="bundleInfo" style="display:none"></div>
+    ${settings.devicesBackfillError ? `<div class="hint" id="backfillErr" style="color:#b00">${esc(settings.devicesBackfillError)}</div>` : ''}
     <div class="row" style="margin-top:10px">
       <button class="btn primary" id="doSync">保存并立即同步</button>
     </div>
 
     <h2>网盘备份（大文件）</h2>
-    <div class="hint" id="cloudStatus">正在检查…</div>    <label class="f">百度网盘 AppKey</label>
+    <div class="hint" id="cloudStatus">正在检查…</div>
+    <label class="f">百度网盘 AppKey</label>
     <input class="t" id="s-bapp" value="${esc(settings.baiduAppKey || '')}" placeholder="开放平台的应用 AppKey">
     <label class="f">百度网盘 SecretKey（只存在本机）</label>
     <input class="t" id="s-bsecret" type="password" value="${esc(settings.baiduSecret || '')}" placeholder="SecretKey">
@@ -3261,29 +3313,77 @@ function renderSettings() {
       : '切换失败';
     if (ok) renderSettings();
   };
-  const personAdd = $('#personAdd');
-  if (personAdd) personAdd.onclick = async () => {
-    const name = (window.prompt('新使用者的显示名字（可中文）：') || '').trim();
-    if (!name) return;
-    const id = newPersonId(name);
-    if ((settings.people || []).some((p) => p.id === id)) {
-      $('#personMsg').textContent = '重名了，再点一次会换随机 id';
+  // 新增/重命名：页面内联输入（不用 window.prompt —— Aegis WebView 不实现 onJsPrompt，
+  // prompt() 直接返回 null，用户点了什么都发生不了。这是手机上的主路径。）
+  let personEditMode = '';   // '' | 'add' | 'rename'
+  const personNameEl = $('#personName');
+  const personEditRow = $('#personEditRow');
+  const personMsg = (t) => { const el = $('#personMsg'); if (el) el.textContent = t; };
+  function closePersonEdit() {
+    personEditMode = '';
+    if (personEditRow) personEditRow.style.display = 'none';
+    if (personNameEl) personNameEl.value = '';
+  }
+  function openPersonEdit(mode) {
+    personEditMode = mode;
+    if (!personNameEl || !personEditRow) return false;
+    personNameEl.value = mode === 'rename' ? ((currentPerson() || {}).name || '') : '';
+    personEditRow.style.display = '';
+    personMsg(mode === 'rename'
+      ? '只改显示名，id 和数据都不动；回车或点「确定」'
+      : '输入显示名字（可中文）；回车或点「确定」后直接切过去');
+    try { personNameEl.focus(); } catch { /* 无焦点也没关系，按钮还能点 */ }
+    return true;
+  }
+  async function commitPersonEdit() {
+    const name = String((personNameEl && personNameEl.value) || '').trim();
+    if (!name) { personMsg('名字不能空着'); return false; }
+    if (personEditMode === 'add') {
+      const id = newPersonId(name);
+      settings.people = [...(settings.people || []), { id, name }];
+      try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+      const ok = await switchPerson(id);
+      closePersonEdit();
+      personMsg(ok ? '已创建并切换到「' + name + '」' : '创建失败');
+      if (ok) renderSettings();
+      return ok;
     }
-    settings.people = [...(settings.people || []), { id, name }];
-    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
-    const ok = await switchPerson(id);
-    $('#personMsg').textContent = ok ? '已创建并切换到「' + name + '」' : '创建失败';
-    if (ok) renderSettings();
-  };
+    if (personEditMode === 'rename') {
+      const cur = currentPerson();
+      settings.people = (settings.people || []).map((p) => (p.id === cur.id ? { ...p, name } : p));
+      try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+      closePersonEdit();
+      renderSettings();
+      toast('已改名（数据不动）');
+      return true;
+    }
+    return false;
+  }
+  const personAdd = $('#personAdd');
+  if (personAdd) personAdd.onclick = () => { openPersonEdit('add'); };
   const personRename = $('#personRename');
-  if (personRename) personRename.onclick = () => {
-    const cur = currentPerson();
-    const name = (window.prompt('改成什么名字？（只改显示名，id 和数据都不动）', cur.name || '') || '').trim();
-    if (!name) return;
-    settings.people = (settings.people || []).map((p) => (p.id === cur.id ? { ...p, name } : p));
-    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
-    renderSettings();
-    toast('已改名（数据不动）');
+  if (personRename) personRename.onclick = () => { openPersonEdit('rename'); };
+  const personOk = $('#personOk');
+  if (personOk) personOk.onclick = () => { commitPersonEdit(); };
+  const personCancel = $('#personCancel');
+  if (personCancel) personCancel.onclick = () => { closePersonEdit(); personMsg(''); };
+  if (personNameEl) personNameEl.onkeydown = (e) => {
+    if (e && (e.key === 'Enter' || e.keyCode === 13)) {
+      e.preventDefault();
+      commitPersonEdit();
+    } else if (e && e.key === 'Escape') {
+      closePersonEdit();
+    }
+  };
+  // 旧整库迁移失败后的手动重试（失败不写 familyDbCopiedAt，所以这里能真的再搬一次）
+  const familyRetry = $('#familyRetry');
+  if (familyRetry) familyRetry.onclick = async () => {
+    familyRetry.disabled = true;
+    let ok = false;
+    try { ok = await migrateOldPersonDbs(); }
+    catch (err) { state.learner.warn = '重试迁移失败：' + String((err && err.message) || err); }
+    if (ok) { toast('旧数据已迁移完成，正在刷新…'); setTimeout(() => location.reload(), 400); }
+    else { renderSettings(); toast('还是没成功，错误已显示在上方'); }
   };
 
   // 网盘：状态 / 凭据 / 授权 / 批量备份（批量层）
@@ -3857,19 +3957,33 @@ async function syncNow(opts) {
     const dir = personSafeName(currentPersonId()) || 'p-main';
     // 一次性回填：旧 devices/*.json（升级前的整包数据）合并进当前人目录，
     // 写 devicesMigratedAt 后不再读旧目录（旧文件留在云端不删）。
+    // 只有「确实没有旧目录」（404 → null）或「整批都合并完了」才写标记；
+    // 网络错误/401 抛出来 → 不写，下次同步重来（mergeState 幂等，重复合并不会错）。
     if (!settings.devicesMigratedAt) {
+      let backfillOk = false;
       try {
         const old = await ghGet('devices');
-        if (Array.isArray(old)) {
+        if (old === null) {
+          backfillOk = true;                 // 旧目录不存在：没什么可搬，这就是「搬完了」
+        } else if (Array.isArray(old)) {
           for (const f of old) {
             if (!f || !f.name || !f.name.endsWith('.json')) continue;
             const one = await ghGet('devices/' + f.name);
-            if (!one || !one.content) continue;
+            if (!one || !one.content) continue;   // 列表里列了但取不到（刚被删）→ 跳过即可
             await mergeState(JSON.parse(b64decode(one.content)));
           }
+          backfillOk = true;
+        } else {
+          backfillOk = true;                 // 不是目录列表（devices 是个文件）：当没有旧目录
         }
-      } catch { /* 旧目录读不到就跳过，不影响本轮同步 */ }
-      settings.devicesMigratedAt = Date.now();
+      } catch (err) {
+        settings.devicesBackfillError = '旧 devices/ 目录回填失败，下次同步会重试：' + String((err && err.message) || err);
+        backfillOk = false;
+      }
+      if (backfillOk) {
+        settings.devicesMigratedAt = Date.now();
+        delete settings.devicesBackfillError;
+      }
       try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
     }
     // 1) 拉当前人目录下所有设备的文件并合并
@@ -3926,7 +4040,8 @@ async function syncRecords() {
     records[d.docId] = ZSync.recordOf({ doc: d, archive: arc, position: readPositions[key], device: deviceId() });
   }
   // P1（2026-11-30）：复习状态（srs 表）纳入记录级同步。一张卡一条
-  // {cardId, due, stability, difficulty, elapsed_days, scheduled_days, reps, lapses, updatedAt}；
+  // {cardId, due, last_review, state, stability, difficulty, elapsed_days, scheduled_days,
+  //  reps, lapses, learning_steps, updatedAt}；
   // drafts 不在 srs 表里，天然不同步；墓碑删掉的卡由 deletedCards 带去云端同删。
   const srsMap = {};
   const deletedIds = state.learner && state.learner.ready ? [...state.learner.deleted] : [];
@@ -3936,9 +4051,14 @@ async function syncRecords() {
         if (!row || !row.cardId) continue;
         srsMap[row.cardId] = {
           cardId: row.cardId, due: Number(row.due) || 0,
+          // state / learning_steps / last_review 必须带上：否则本地没有这行的设备
+          // 会拿到「半条」srs（状态退回 New、学习步丢失），到期第一天就重算。
+          last_review: Number(row.last_review) || 0,
+          state: Number(row.state) || 0,
           stability: Number(row.stability) || 0, difficulty: Number(row.difficulty) || 0,
           elapsed_days: Number(row.elapsed_days) || 0, scheduled_days: Number(row.scheduled_days) || 0,
           reps: Number(row.reps) || 0, lapses: Number(row.lapses) || 0,
+          learning_steps: Number(row.learning_steps) || 0,
           updatedAt: Number(row.updatedAt) || 0,
         };
       }
@@ -3981,6 +4101,10 @@ async function syncRecords() {
           difficulty: Number(e.difficulty) || 0, elapsed_days: Number(e.elapsed_days) || 0,
           scheduled_days: Number(e.scheduled_days) || 0, reps: Number(e.reps) || 0,
           lapses: Number(e.lapses) || 0, updatedAt: Number(e.updatedAt) || Date.now(),
+          // 三个字段缺了就退回 New/丢学习步（建议 5）：远端没带时才用本地的，别覆盖成 0
+          last_review: e.last_review != null ? (Number(e.last_review) || 0) : Number((local || {}).last_review) || 0,
+          state: e.state != null ? (Number(e.state) || 0) : Number((local || {}).state) || 0,
+          learning_steps: e.learning_steps != null ? (Number(e.learning_steps) || 0) : Number((local || {}).learning_steps) || 0,
           version: 'FSRS-6',
         });
       }

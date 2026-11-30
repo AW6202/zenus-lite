@@ -319,8 +319,11 @@ const FIXTURE = `
     // 旧代码不同步 srs，必挂。
     const srs = await evalT(cdp, FIXTURE + `
       const t = mkTransport();
+      // 建议 5（2026-11-30 审）：载荷必须整条走 —— state / learning_steps / last_review
+      // 缺一个，本地没有该行的设备就会拿半条 srs（退回 New、丢学习步）。
       const srsRow = (reps, updatedAt) => ({ cardId: 'card-x', due: updatedAt, stability: 3, difficulty: 5,
-        elapsed_days: 0, scheduled_days: 1, reps, lapses: 0, updatedAt });
+        elapsed_days: 0, scheduled_days: 1, reps, lapses: 0,
+        state: 2, learning_steps: 1, last_review: updatedAt - 1, updatedAt });
       // A：card-x reps=1（旧）；B：card-x reps=2（新）；B 还删了 card-dead（墓碑）
       const aRec = { 'doc-1': ZSync.recordOf({ doc: book('doc-1', 'k1', '书 1'), archive: arc, position: pos(10, 1, 'dev-a'), device: 'dev-a' }) };
       await ZSync.syncNow({ driver: t, person: 'p-alice', device: 'dev-a', records: aRec,
@@ -338,12 +341,19 @@ const FIXTURE = `
         aTookNew: ra2.state.srs['card-x'] && ra2.state.srs['card-x'].reps === 2,
         aDeletedDead: !ra2.state.srs['card-dead'],
         deletedCardsUnion: (ra2.state.deletedCards || []).includes('card-dead'),
+        bFullRow: !!(rb.state.srs['card-x'] && rb.state.srs['card-x'].state === 2
+          && rb.state.srs['card-x'].learning_steps === 1
+          && rb.state.srs['card-x'].last_review === 199),
+        aRowInState: !!(ra2.state.srs['card-x'] && ra2.state.srs['card-x'].state === 2
+          && ra2.state.srs['card-x'].learning_steps === 1),
       };
     `);
     check('srs 按 updatedAt 新者胜合并（A 旧 reps=1 不顶掉 B 新 reps=2）',
       srs.bTookNew && srs.aTookNew, srs);
     check('墓碑删掉的卡连 srs 一起删，deletedCards 并集传下去',
       srs.bDeletedDead && srs.aDeletedDead && srs.deletedCardsUnion, srs);
+    check('srs 整条走：state / learning_steps / last_review 合并后不丢（不是半条）',
+      srs.bFullRow && srs.aRowInState, srs);
 
     // ── 11.（2026-11-30）两个人目录互不可见 ──
     const sep = await evalT(cdp, FIXTURE + `
