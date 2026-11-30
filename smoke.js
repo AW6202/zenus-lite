@@ -25,6 +25,76 @@ function check(name, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '   ← ' + JSON.stringify(detail)}`);
 }
 
+// ── 静态 Gate：JS 对话框 ─────────────────────────────
+// 为什么要有：Aegis 的 WebChromeClient 没 override onJsPrompt/onJsConfirm，
+// Android 默认实现是 no-op → prompt() 立刻返回 null、confirm() 返回 false。
+// 手机上用户点一下「什么都没发生」，代码不报错、日志也没有——只能靠静态检查拦。
+// 判据按「所有能弹对话框的写法」写，不是按 `window.prompt` 写
+// （2026-11-30 就是这么漏掉 3 处裸 prompt( 的）。
+/**
+ * 逐行拆代码：raw = 去注释后的原文（白名单按它匹配签名）；
+ * code = 同上去掉字符串内容（只用来判「是不是真的调用」，字符串里写 prompt( 不算）。
+ */
+function codeLines(src) {
+  const out = [];
+  let q = null, block = false;
+  const lines = String(src).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i];
+    let raw = '', code = '';
+    for (let j = 0; j < s.length; j++) {
+      const ch = s[j], nx = s[j + 1];
+      if (block) { if (ch === '*' && nx === '/') { block = false; j++; } continue; }
+      if (q) {
+        raw += ch; code += (ch === q ? ch : ' ');
+        if (ch === '\\') { if (nx) { raw += nx; code += ' '; j++; } continue; }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { q = ch; raw += ch; code += ch; continue; }
+      if (ch === '/' && nx === '/') break;
+      if (ch === '/' && nx === '*') { block = true; j++; continue; }
+      raw += ch; code += ch;
+    }
+    out.push({ line: i + 1, raw, code });
+    q = null;   // 单/双引号与模板串都按「不跨行」处理（模板串跨行会把后面整片误判成字符串，
+                // 得不偿失）；代价是模板里的 HTML 注释要被当成代码扫——所以那两处注释改写掉了。
+  }
+  return out;
+}
+/** 返回 [{file, line, hit, raw}]；hit 为命中的写法（prompt( / confirm( / window.prompt( …） */
+function findJsDialogs(files) {
+  const hits = [];
+  const bare = /(^|[^.\w$])(prompt|confirm)\s*\(/;
+  const viaWindow = /(window|self|globalThis|top|parent)\s*\.\s*(prompt|confirm)\s*\(/;
+  for (const f of files) {
+    const p = path.join(ROOT, f);
+    if (!fs.existsSync(p)) { hits.push({ file: f, line: 0, hit: '文件不存在', raw: '' }); continue; }
+    for (const { line, raw, code } of codeLines(fs.readFileSync(p, 'utf8'))) {
+      const m1 = bare.exec(code);
+      const m2 = viaWindow.exec(code);
+      if (m1) hits.push({ file: f, line, hit: m1[2] + '(', raw });
+      else if (m2) hits.push({ file: f, line, hit: m2[0].trim(), raw });
+    }
+  }
+  return hits;
+}
+
+// 既有欠账（js-dialogs 单，2026-11-30 二轮审明确「本轮不做」）。
+// 白名单是**会缩的**：哪天那 9 处修好了而没删条目，Gate 会以「已修但白名单未删」变红，
+// 逼着把条目删掉——不会悄悄留在那里给下一处同款 bug 打掩护。
+const DIALOG_DEBT = [
+  { file: 'app.js', sig: "prompt('书源变量", why: '书源变量 key=value' },
+  { file: 'app.js', sig: "prompt('跳到第几页", why: '阅读器跳页' },
+  { file: 'app.js', sig: "prompt('目录通常在前面几页", why: 'OCR 页范围' },
+  { file: 'app.js', sig: "prompt('跳到第几节", why: '阅读器跳节' },
+  { file: 'app.js', sig: 'typeof confirm !== ', why: '导入进度前预览确认' },
+  { file: 'app.js', sig: "confirm('从第 ", why: '连转多页确认' },
+  { file: 'app.js', sig: "confirm('清空全部书源？", why: '清空书源确认' },
+  { file: 'app.js', sig: "confirm('清空全部体检记录？", why: '清空体检记录确认' },
+  { file: 'app.js', sig: "confirm('删除 ' + bad.length", why: '删除不可用书源确认' },
+];
+
 // ── 静态服务器（不起 python，少一个依赖）──────────────
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
   '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.epub': 'application/epub+zip',
@@ -319,6 +389,37 @@ class CDP {
   await makeFixtures(pdfArg, scanArg);
   const srv = await serve();
   const base = `http://127.0.0.1:${PORT}/.scratch/smoke/`;
+
+  // 静态 Gate（二轮审要求）：App 里 prompt()/confirm() 是 no-op，出现即红。
+  // 不依赖浏览器，所以放在最前面——就算 Edge 起不来，这条判据也照样给结论。
+  // 先自检探测器本身（免得「Gate 绿」其实是探测器不工作）。
+  const gateFixture = path.join('.scratch', 'smoke', 'dialog-gate-selftest.js');
+  fs.mkdirSync(TMP, { recursive: true });
+  fs.writeFileSync(path.join(ROOT, gateFixture), [
+    '// 注释里的 prompt( 和 confirm( 不算',
+    '/* 块注释里的 confirm( 也不算 */',
+    "const a = prompt('裸调用');",
+    "if (!confirm('裸 confirm')) return;",
+    "const b = window.prompt('window 形式');",
+    "const c = ev.prompt();                 // 属性调用不算（不是对话框）",
+    'const d = `字符串里的 prompt( 只是文字`;',
+  ].join('\n'));
+  const selfHits = findJsDialogs([gateFixture]);
+  const selfOk = selfHits.length === 3
+    && selfHits.some((h) => h.line === 3 && h.hit === 'prompt(')
+    && selfHits.some((h) => h.line === 4 && h.hit === 'confirm(')
+    && selfHits.some((h) => h.line === 5 && /window\.prompt/.test(h.hit));
+  check('静态 Gate 自检：裸/window 形式都抓到，注释、ev.prompt()、字符串字样都不误报',
+    selfOk, { hits: selfHits });
+  try { fs.unlinkSync(path.join(ROOT, gateFixture)); } catch { /* 留着也无害 */ }
+
+  const dialogHits = findJsDialogs(['app.js', 'conv.js', 'sync.js']);
+  const newDialogs = dialogHits.filter((h) => !DIALOG_DEBT.some((d) => d.file === h.file && h.raw.includes(d.sig)));
+  const staleDebt = DIALOG_DEBT.filter((d) => !dialogHits.some((h) => h.file === d.file && h.raw.includes(d.sig)));
+  check(`静态 Gate：app.js/conv.js/sync.js 除注释外无新增 prompt(/confirm(（已知欠账 ${DIALOG_DEBT.length} 处，js-dialogs 单）`,
+    newDialogs.length === 0 && staleDebt.length === 0,
+    { 新增: newDialogs, 已修但白名单未删: staleDebt });
+
   // 每次跑用全新的 profile 目录，不去递归删旧的：旧 profile 里有几百个文件，
   // 删除会撞上环境的批量删除阈值（safe-delete），把整份冒烟在启动阶段就崩掉。
   // .scratch 本来就是一次性目录，遗留的旧 profile 留着不影响任何东西。
@@ -2763,6 +2864,40 @@ class CDP {
     `);
     check('家庭账户 ⑫ 旧库不存在时探测返回 null，且不留下凭空建出来的空库',
       fam9.rows === null && fam9.exists !== true, fam9);
+
+    // 必修 4（二轮审）：百度授权码粘贴。原生用 redirect_uri=oob，code 只能人工粘回来；
+    // 旧代码用 prompt() → App 里返回 null → 授权流程断在最后一步（P2 主路径走不完）。
+    const cloud1 = await probe('网盘授权 · 粘 code', `
+      renderSettings();
+      const savedPrompt = window.prompt, savedOpen = window.open, savedCore = window.coreCall;
+      let promptUsed = 0, opened = '';
+      const calls = [];
+      window.prompt = () => { promptUsed++; return null; };
+      window.open = (u) => { opened = String(u || ''); return null; };
+      window.coreCall = async (cmd, args) => {
+        calls.push({ cmd, args: args || {} });
+        if (cmd === 'cloud.authUrl') return { url: 'https://openapi.baidu.com/oauth/2.0/authorize?client_id=x' };
+        if (cmd === 'cloud.auth') return { ok: true, expiresIn: 2592000 };
+        return null;
+      };
+      // 第一步：点「授权」→ 应打开授权页并露出粘贴行
+      document.getElementById('baiduAuth').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const row = document.getElementById('cloudCodeRow');
+      const rowShown = !!row && row.style.display !== 'none';
+      // 第二步：粘 code 回车 → 应把 trim 过的 code 交给 cloud.auth
+      const input = document.getElementById('s-cloudcode');
+      input.value = '  ABC-123  ';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 500));
+      const authCall = calls.filter((c) => c.cmd === 'cloud.auth').pop() || null;
+      window.prompt = savedPrompt; window.open = savedOpen; window.coreCall = savedCore;
+      return { promptUsed, opened, rowShown, authCalled: !!authCall,
+        code: authCall && authCall.args.code };
+    `);
+    check('网盘授权 ① prompt 返回 null 时，授权码仍能经内联输入交给 cloud.auth（App 主路径走得完）',
+      cloud1.promptUsed === 0 && cloud1.rowShown === true && cloud1.authCalled === true
+        && cloud1.code === 'ABC-123' && /openapi\.baidu\.com/.test(cloud1.opened), cloud1);
 
     // 冷启动记住上次的人：切到 B → 重新导航（同一 profile，localStorage 还在）→ 应该还在 B
     await probe('家庭账户 · 冷启动前置', `

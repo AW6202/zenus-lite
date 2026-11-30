@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-11-30.2';
+const BUILD = '2026-11-30.3';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -3017,13 +3017,20 @@ async function cloudStatus() {
   try { return await coreCall('cloud.status', {}, 5000); } catch (e) { return null; }
 }
 
-async function cloudAuthFlow() {
+// 授权两步走（必修 4，2026-11-30 二轮审）：App 里 prompt() 静默返回 null，
+// 所以「粘授权码」必须是页面内联输入，不能靠 JS 对话框。
+// 第一步：拿授权链接并打开；第二步：把页面上那串 code 交回原生换 token。
+async function cloudAuthStart() {
   const r = await coreCall('cloud.authUrl', {}, 5000);
   if (!r || !r.url) throw new Error('拿不到授权链接（App 版本过旧？）');
-  window.open(r.url, '_blank');
-  const code = prompt('授权后页面会显示一串 code，粘贴到这里：');
-  if (!code) return null;
-  return await coreCall('cloud.auth', { code: code.trim() }, 20000);
+  try { window.open(r.url, '_blank'); } catch { /* 打不开就把链接写在提示里，用户自己复制 */ }
+  return r.url;
+}
+
+async function cloudAuthSubmit(code) {
+  const c = String(code || '').trim();
+  if (!c) return null;
+  return await coreCall('cloud.auth', { code: c }, 20000);
 }
 
 /** 把一段字节分块喂给原生暂存区，返回落盘路径。 */
@@ -3133,8 +3140,8 @@ function renderSettings() {
       <button class="btn" id="personAdd">新增使用者</button>
       <button class="btn" id="personRename">重命名</button>
     </div>
-    <!-- 内联输入，不用 window.prompt：Aegis 的 WebChromeClient 没实现 onJsPrompt，
-         prompt() 会静默返回 null（点了没反应）。回车与「确定」等价。 -->
+    <!-- 内联输入，不用 JS 对话框：Aegis 的 WebChromeClient 没实现 onJsPrompt，
+         对话框调用会静默返回空（点了没反应）。回车与「确定」等价。 -->
     <div class="row" id="personEditRow" style="display:none;margin-top:8px">
       <input class="t" id="personName" style="flex:1 1 auto;min-width:0" placeholder="显示名字（可中文）">
       <button class="btn primary" id="personOk">确定</button>
@@ -3174,6 +3181,12 @@ function renderSettings() {
       <button class="btn primary" id="cloudBackupAll">备份书架材料</button>
     </div>
     <div class="hint" id="cloudMsg"></div>
+    <!-- 授权第二步：百度用 redirect_uri=oob，只把 code 显示在网页上，必须由人粘回来。
+         不用 JS 对话框 —— App 的 WebChromeClient 没实现 onJsPrompt，这类调用是 no-op。 -->
+    <div class="row" id="cloudCodeRow" style="display:none;margin-top:8px">
+      <input class="t" id="s-cloudcode" style="flex:1 1 auto;min-width:0" placeholder="粘贴授权码 code">
+      <button class="btn primary" id="cloudCodeOk">确定</button>
+    </div>
 
     <h2>已掌握词表</h2>
     <div class="hint">共 <span id="knownCount">${Object.keys(known).length}</span> 条。复习稳（间隔≥21天且连续答对）会自动加入，答错自动移出；抓生词时会跳过这些。</div>
@@ -3414,10 +3427,40 @@ function renderSettings() {
   };
   const bAuth = $('#baiduAuth');
   if (bAuth) bAuth.onclick = async () => {
+    const msg = $('#cloudMsg');
     try {
-      const r = await cloudAuthFlow();
-      if (r) { toast('授权成功'); renderSettings(); }
-    } catch (e) { toast('授权失败：' + e.message); }
+      const url = await cloudAuthStart();
+      const row = $('#cloudCodeRow');
+      if (row) row.style.display = '';
+      const codeEl = $('#s-cloudcode');
+      if (msg) msg.textContent = '授权页已打开：把页面上那串 code 粘到下面，点「确定」（回车也行）。'
+        + '页面打不开的话，手动打开这个链接：' + url;
+      try { if (codeEl) codeEl.focus(); } catch { /* 无焦点不影响按钮 */ }
+    } catch (e) {
+      if (msg) msg.textContent = '取授权链接失败：' + e.message;
+      toast('授权失败：' + e.message);
+    }
+  };
+  // 授权第二步的提交：确定按钮与回车等价
+  async function submitCloudCode() {
+    const el = $('#s-cloudcode');
+    const msg = $('#cloudMsg');
+    const code = String((el && el.value) || '').trim();
+    if (!code) { if (msg) msg.textContent = '先粘贴授权码，再点确定'; return null; }
+    if (msg) msg.textContent = '正在用授权码换 token…';
+    let r = null;
+    try { r = await cloudAuthSubmit(code); }
+    catch (e) { if (msg) msg.textContent = '授权失败：' + e.message; return null; }
+    if (!r) { if (msg) msg.textContent = '授权没成功（App 版本过旧或缺凭据），检查后把 code 再试一次'; return null; }
+    toast('授权成功');
+    renderSettings();
+    return r;
+  }
+  const cloudCodeOk = $('#cloudCodeOk');
+  if (cloudCodeOk) cloudCodeOk.onclick = () => { submitCloudCode(); };
+  const cloudCodeEl = $('#s-cloudcode');
+  if (cloudCodeEl) cloudCodeEl.onkeydown = (e) => {
+    if (e && (e.key === 'Enter' || e.keyCode === 13)) { e.preventDefault(); submitCloudCode(); }
   };
   const bBackup = $('#cloudBackupAll');
   if (bBackup) bBackup.onclick = () => cloudBackupAll(bBackup);
