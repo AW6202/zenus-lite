@@ -3127,11 +3127,16 @@ class CDP {
       const afterA = { uploads, deletes };
       const recA = await matGet(matA.id);
 
-      // ② 同名同大小同 md5 → 跳过，不删不传
-      const matB = { id: 'idem-b.pdf|20', name: 'idem-b.pdf', kind: 'pdf', bytes: 20, blob: new Uint8Array(20),
-                     cloud: { md5: 'md5B' } };
-      await matPut(matB);
-      for (let i = 0; i < 40 && (await cloudQueueStats()).queued === 0; i++) await new Promise(r => setTimeout(r, 50));
+      // ② 同名同大小同 md5 + fp 一致（已稳定态）→ 跳过，不删不传。
+      // 老记录无 cloud.fp 按 §1 会重传一次（由「云端指纹」用例验）；这里手工排一条 fp 一致的队列项，
+      // 专门覆盖 cloudSyncOnce 的「云端已有同一份」分支本身。
+      const matBBytes = new Uint8Array(20);
+      const fpB = await matFp({ kind:'pdf', blob: matBBytes });
+      const matB = { id: 'idem-b.pdf|20', name: 'idem-b.pdf', kind: 'pdf', bytes: 20, blob: matBBytes,
+                     cloud: { md5: 'md5B', fp: fpB } };
+      await matPut(matB);   // 入队口按 fp 直接跳过
+      await cloudqPut({ id:matB.id, name:matB.name, size:20, fp:fpB,
+                        queuedAt:Date.now(), tries:0, nextAt:0, lastError:'', failed:false });
       remoteList = [{ name: cloudDocId(matB.id) + '.pdf', size: 20, md5: 'md5B', fsId: 2 }];
       await cloudSyncOnce({ force: true });
       const afterB = { uploads, deletes };
@@ -3169,6 +3174,115 @@ class CDP {
       cqIdem.afterC.uploads === 2 && cqIdem.afterC.deletes === 2, cqIdem.afterC);
     check('云端书库 ⑤d 老桥回字符串（大小未知）→ 按同名跳过，绝不删了重传（2026-12-01 审）',
       cqIdem.afterD.uploads === 2 && cqIdem.afterD.deletes === 2, cqIdem.afterD);
+
+    // ── §1 上传指纹幂等：同名同大小内容变了要重传；老桥/无 fp 兼容（旧码必挂）──
+    const fpT = await probe('云端书库 · 上传指纹幂等', `
+      const cbs = [];
+      let uploads = 0, deletes = 0, staged = 0;
+      let remoteList = [];
+      const respond = (m) => {
+        const a = m.args || {};
+        switch (m.cmd) {
+          case 'cloud.status': return { configured: true, rootDir: '/apps/Aegis/zenus' };
+          case 'cloud.list': return remoteList.slice();
+          case 'cloud.mkdir': return { ok: true };
+          case 'cloud.delete': deletes++; return { ok: true };
+          case 'cloud.stage.begin': staged = 0; return { id: 'st-fp' };
+          case 'cloud.stage.chunk': staged += atob(a.data).length; return { bytes: 0 };
+          case 'cloud.stage.end': return { file: 'C:/tmp/fp.bin' };
+          case 'cloud.upload': uploads++; return { path: a.remote, size: staged, md5: 'md5-new' };
+          default: return {};
+        }
+      };
+      window.zenus = { postMessage(raw) { const m = JSON.parse(raw); const d = respond(m);
+          cbs.forEach(cb => cb({ data: JSON.stringify({ id: m.id, ok: true, data: d }) })); },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); } };
+      CTRL = null; clearTimeout(cloudTimer); cloudTimer = null;
+
+      // A) 纯函数采样语义：中间改不变、头/尾/kind 改就变、无字节返回空
+      const arrA = new Uint8Array(20000); for (let i=0;i<arrA.length;i++) arrA[i]=i%251;
+      const f0 = await matFp({ kind:'pdf', blob: arrA });
+      const arrMid = arrA.slice(); arrMid[10000] = (arrMid[10000]+1)%256;
+      const fMid = await matFp({ kind:'pdf', blob: arrMid });
+      const arrHead = arrA.slice(); arrHead[0] = (arrHead[0]+1)%256;
+      const fHead = await matFp({ kind:'pdf', blob: arrHead });
+      const arrTail = arrA.slice(); arrTail[arrTail.length-1] = (arrTail[arrTail.length-1]+1)%256;
+      const fTail = await matFp({ kind:'pdf', blob: arrTail });
+      const fKind = await matFp({ kind:'epub', blob: arrA });
+      const fNone = await matFp({ kind:'pdf', bytes: 10 });
+      const pure = { f0, midSame:fMid===f0, headDiff:fHead!==f0, tailDiff:fTail!==f0,
+                     kindDiff:fKind!==f0, none:fNone, hex:/^[0-9a-f]{8}$/.test(f0) };
+
+      // B) 内容相同 → 不入队；改一个字节（同名同大小）→ 入队并真的重传
+      const idA = 'fp-a.pdf|10', fnameA = cloudDocId(idA) + '.pdf';
+      const bytesA = new Uint8Array(10);
+      const recA0 = { id:idA, name:'fp-a.pdf', kind:'pdf', bytes:10, blob:bytesA,
+        cloud:{ path:'/apps/Aegis/zenus/x/books/' + fnameA, size:10, md5:'md5-old', fp:await matFp({kind:'pdf',blob:bytesA}) } };
+      await matPut(recA0);
+      const qSame = (await cloudqAll()).some(x => x.id === idA);
+      const bytesB = new Uint8Array(10); bytesB[3] = 7;   // 同大小、内容不同
+      const recA1 = { ...recA0, blob: bytesB };
+      await matPut(recA1);
+      for (let i=0;i<40 && !(await cloudqAll()).some(x=>x.id===idA);i++) await new Promise(r=>setTimeout(r,50));
+      const queued = (await cloudqAll()).find(x => x.id === idA) || {};
+      remoteList = [{ name:fnameA, size:10, md5:'md5-old' }];   // 旧判据 name+size+md5 全同
+      await cloudSyncOnce({ force:true });
+      const recAfterA = await matGet(idA);
+      const changed = { uploads, deletes, queuedFp:queued.fp || '', wantFp:await matFp(recA1),
+                        savedFp:(recAfterA && recAfterA.cloud && recAfterA.cloud.fp) || '',
+                        left:(await cloudqAll()).length };
+      // 再跑一轮：内容没再变 → 0 上传
+      await matPut(await matGet(idA));
+      await cloudSyncOnce({ force:true });
+      const stable = { uploads, deletes };
+
+      // C) 老记录无 fp：只重传一次，第二轮 0 上传
+      const idB = 'fp-b.pdf|20', fnameB = cloudDocId(idB) + '.pdf';
+      const recB = { id:idB, name:'fp-b.pdf', kind:'pdf', bytes:20, blob:new Uint8Array(20),
+        cloud:{ path:'/apps/Aegis/zenus/x/books/' + fnameB, size:20, md5:'md5-old' } };
+      await matPut(recB);
+      for (let i=0;i<40 && !(await cloudqAll()).some(x=>x.id===idB);i++) await new Promise(r=>setTimeout(r,50));
+      remoteList = [{ name:fnameB, size:20, md5:'md5-old' }];
+      await cloudSyncOnce({ force:true });
+      const recAfterB = await matGet(idB);
+      const oldFirst = { uploads, deletes, fp:(recAfterB && recAfterB.cloud && recAfterB.cloud.fp) || '' };
+      await matPut(await matGet(idB));
+      await cloudSyncOnce({ force:true });
+      const oldSecond = { uploads, deletes };
+
+      // D) 老桥字符串（size/md5 未知）+ 老记录无 fp → 仍按同名跳过，不删不传
+      const idC = 'fp-c.pdf|30', fnameC = cloudDocId(idC) + '.pdf';
+      const recC = { id:idC, name:'fp-c.pdf', kind:'pdf', bytes:30, blob:new Uint8Array(30),
+        cloud:{ path:'/apps/Aegis/zenus/x/books/' + fnameC, size:30, md5:'md5-old' } };
+      await matPut(recC);
+      for (let i=0;i<40 && !(await cloudqAll()).some(x=>x.id===idC);i++) await new Promise(r=>setTimeout(r,50));
+      remoteList = [fnameC];
+      await cloudSyncOnce({ force:true });
+      const recAfterC = await matGet(idC);
+      const legacy = { uploads, deletes, fp:(recAfterC && recAfterC.cloud && recAfterC.cloud.fp) || '' };
+
+      // 收尾
+      for (const id of [idA,idB,idC]) await matDelete(id);
+      for (const it of await cloudqAll()) await cloudqDel(it.id);
+      clearTimeout(cloudTimer); cloudTimer = null;
+      window.zenus = undefined; CTRL = null;
+      return { pure, qSame, changed, stable, oldFirst, oldSecond, legacy };
+    `);
+    const fp = fpT.pure || {}, ch = fpT.changed || {}, st = fpT.stable || {};
+    const of = fpT.oldFirst || {}, os = fpT.oldSecond || {}, lg = fpT.legacy || {};
+    check('云端指纹 §1 纯函数：采样（中间改不变/头尾 kind 改就变）、8 位 hex、无字节空串（旧码无此函数必挂）',
+      fp.hex === true && fp.midSame === true && fp.headDiff === true && fp.tailDiff === true
+      && fp.kindDiff === true && fp.none === '', fp);
+    check('云端指纹 §1 内容相同不入队；同名同大小内容改 → 入队且真的删旧重传（只比 size 的旧码必挂）',
+      fpT.qSame === false && ch.uploads === 1 && ch.deletes === 1
+      && ch.queuedFp === ch.wantFp && ch.savedFp === ch.wantFp, fpT);
+    check('云端指纹 §1 上传写回 cloud.fp，再跑一轮 0 上传（不写回会无限重传）',
+      st.uploads === ch.uploads && st.deletes === ch.deletes, fpT);
+    check('云端指纹 §1 老记录无 fp → 第一次重传一次并补 fp，第二轮 0 上传',
+      of.uploads === 2 && of.deletes === 2 && /^[0-9a-f]{8}$/.test(of.fp || '')
+      && os.uploads === 2 && os.deletes === 2, fpT);
+    check('云端指纹 §1 老桥回字符串（大小未知）→ 仍按同名跳过，不删不传（旧口径不许破）',
+      lg.uploads === 2 && lg.deletes === 2, fpT);
 
     // ── 漫画云端往返（2026-12-01 尾巴 §1）──────────────────────────
     // 上传端用真正的 importComicZip 造一份漫画（zip 里 img/ 两张图），拿它的原始 id；
@@ -3854,6 +3968,42 @@ class CDP {
       const eOut = { err:String(settings.textsError || ''), recErr:String(settings.syncRecordsError || ''),
                      text:eEl ? eEl.textContent : '', color:eEl ? eEl.style.color : '' };
 
+      // G) §2 每轮上限 8：10 份 → 8 + 2；设置页「还剩 M 份待上传」传完消失
+      window.syncDriverFor = () => mkDriver(false);
+      window.matAll = async () => (await realMatAll()).filter((m) => testIds.has(m.id));
+      const rIds = [];
+      for (let i=1;i<=10;i++) {
+        const id = 'smoke-texts-rate' + i + '|1';
+        rIds.push(id); testIds.add(id);
+        await matPut({ id, name:'限速书'+String(i).padStart(2,'0')+'.md', kind:'md', savedAt:4000+i,
+                       chapters:[{ title:'第1章', text:'正文'+i, html:'' }] });
+        delete texts[cloudDocId(id)];
+      }
+      settings.textsError = '';
+      const tipNow = async () => { state.tab = 'settings'; renderSettings();
+        await new Promise(r => setTimeout(r, 20));
+        return (document.getElementById('textsSync') || {}).textContent || ''; };
+      const gTip0 = await tipNow();
+      calls.length = 0;
+      const gr1 = await syncTexts();
+      const gPuts1 = putN();
+      const gTip1 = await tipNow();
+      calls.length = 0;
+      const gr2 = await syncTexts();
+      const gPuts2 = putN();
+      const gTip2 = await tipNow();
+      const gOut = { uploaded1:gr1.uploaded, puts1:gPuts1, uploaded2:gr2.uploaded, puts2:gPuts2,
+                     tip0:gTip0, tip1:gTip1, tip2:gTip2 };
+
+      // H) §2 失败文案用书名、不带 docId 前缀
+      const idH = 'smoke-texts-errname.md|1';
+      delete texts[cloudDocId(idH)];
+      window.syncDriverFor = () => mkDriver(true);
+      window.matAll = async () => [{ id:idH, name:'失败书名可见.md', kind:'md', savedAt:5000,
+                                     chapters:[{ title:'x', text:'y', html:'' }] }];
+      const hr = await syncTexts();
+      const hOut = { err:String(settings.textsError||''), errors:hr.errors || [] };
+
       // F) 索引落 learner 快照：重启路径 loadLearnerMeta 能读回来（不占 LS 键）
       const lsnap = { migratedAt:state.learner.migratedAt, counts:state.learner.counts,
                       warn:state.learner.warn, overrides:state.learner.overrides, deleted:state.learner.deleted };
@@ -3876,8 +4026,9 @@ class CDP {
       saveJSON(LS.cloudOnly, JSON.parse(savedCO));
       try { await delMatRaw(idA); } catch {}
       try { await delMatRaw(idBig); } catch {}
+      for (const id of rIds) { try { await delMatRaw(id); } catch {} }
       state.tab = savedTab;
-      return { a1, a2, a3, bigOut, cOut, dOut, eOut, fOut };
+      return { a1, a2, a3, bigOut, cOut, dOut, eOut, fOut, gOut, hOut };
     `);
     const ta = ts.a1 || {}, ta2 = ts.a2 || {}, ta3 = ts.a3 || {};
     const tb = ts.bigOut || {}, tc = ts.cOut || {}, td = ts.dOut || {};
@@ -3901,6 +4052,15 @@ class CDP {
       && /正文同步失败/.test(te.text || '') && /b00020|rgb\(176/.test(te.color || ''), te);
     check('正文 §1.1 索引落 learner 快照：重启后不靠同步也读得回（不占 LS 键）',
       tf.restored.savedAt === 5000 && tf.restored.key === 'ks' && tf.restored.name === '快照正文', tf);
+    const tg = ts.gOut || {}, th = ts.hOut || {};
+    check('正文 §2 每轮最多 8 份：10 份第一轮 8、第二轮 2（旧码一轮 10，必挂）',
+      tg.uploaded1 === 8 && tg.puts1 === 8 && tg.uploaded2 === 2 && tg.puts2 === 2, tg);
+    check('正文 §2 设置页「还剩 M 份待上传」：10→2→0，传完消失（旧码无此文案必挂）',
+      /还剩 10 份待上传/.test(tg.tip0 || '') && /还剩 2 份待上传/.test(tg.tip1 || '')
+      && !/还剩 \d+ 份待上传/.test(tg.tip2 || ''), tg);
+    check('正文 §2 失败文案用书名、不含 docId 前缀（旧码 docId: 必挂）',
+      /失败书名可见\.md/.test(th.err || '') && !/m[0-9a-f]{16}/.test(th.err || '')
+      && th.errors.length === 1, th);
 
     // 收尾：别把页面留在阅读器/对话框上（后续只有静态检查了，但保持干净）
     await cdp.eval(`

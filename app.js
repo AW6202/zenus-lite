@@ -1440,16 +1440,16 @@ async function cloudEnqueue(rec) {
   if (!nativePort()) return false;              // 浏览器里没有桥：不建队列（§3 #7）
   if (!matHasBytes(rec)) return false;
   const size = matBytes(rec);
-  // §2.3：「已经传过」= 大小一致。本地没有 md5（材料落库从不写 rec.md5），判据只按 size；
-  // 云端 md5 只在差集同步里与 cloud.md5 比（那里两边都有）。别写成"两边都有 md5 再比"——
-  // 那句在这里恒真，属于假判据（2026-12-01 审）。
-  if (rec.cloud && rec.cloud.path && Number(rec.cloud.size) === size) return false;
-  // 已排队就只更新名字/大小：tries/nextAt/failed 必须保住 —— 否则点开书读一下
+  // 2026-12-01 polish §1：只比 size 会漏掉「同名同大小但内容改了」（OCR 后重导）。
+  // 跳过条件 = 上次上传写回的指纹与当前采样指纹相等；老记录没有 cloud.fp → 重传一次，之后稳定。
+  const fp = await matFp(rec);
+  if (rec.cloud && rec.cloud.fp && fp && rec.cloud.fp === fp) return false;
+  // 已排队就只更新名字/大小/指纹：tries/nextAt/failed 必须保住 —— 否则点开书读一下
   // （matTouch→matPut→这里）就把 5 次上限和退避清零，「失败 M」永远留不住。
   let prev = null;
   try { prev = (await cloudqAll()).find((x) => x && x.id === rec.id) || null; } catch { prev = null; }
   await cloudqPut({
-    id: rec.id, name: rec.name || '', size,
+    id: rec.id, name: rec.name || '', size, fp,
     queuedAt: (prev && prev.queuedAt) || Date.now(),
     tries: (prev && Number(prev.tries)) || 0,
     nextAt: (prev && Number(prev.nextAt)) || 0,
@@ -1484,6 +1484,50 @@ function matBytes(r) {
   }
   return Number(r.bytes) || 0;
 }
+
+/**
+ * §1 采样指纹：kind|size + 头 8KB + 尾 8KB 的 FNV-1a 32 位（8 位十六进制）。
+ * 纯函数、可被 smoke 直接调；只取采样，绝不整份哈希（30MB 书每次开页都会算）。
+ * 字节源与上传一致：m.blob || m.images[0]；没字节返回 ''（空指纹一律视为无法判等）。
+ */
+async function matFp(m) {
+  if (!m || m.tooBig) return '';
+  const size = matBytes(m);
+  if (!(size > 0)) return '';
+  const src = m.blob || (m.images && m.images[0]);
+  if (!src) return '';
+  const HEAD = 8192;
+  let head = null, tail = null, whole = null;
+  if (ArrayBuffer.isView(src)) {
+    whole = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+  } else if (src instanceof ArrayBuffer) {
+    whole = new Uint8Array(src);
+  } else if (typeof src.slice === 'function' && typeof src.arrayBuffer === 'function') {
+    // Blob：先 slice 再取字节，不把整本书读进内存
+    const n = Number(src.size) || size;
+    if (n <= HEAD * 2) whole = new Uint8Array(await src.slice(0, n).arrayBuffer());
+    else {
+      head = new Uint8Array(await src.slice(0, HEAD).arrayBuffer());
+      tail = new Uint8Array(await src.slice(n - HEAD, n).arrayBuffer());
+    }
+  } else return '';
+  if (whole) {
+    if (!whole.length) return '';
+    if (whole.length <= HEAD * 2) { head = whole; tail = null; }
+    else { head = whole.subarray(0, HEAD); tail = whole.subarray(whole.length - HEAD); }
+  }
+  if ((!head || !head.length) && (!tail || !tail.length)) return '';
+  let h = 0x811c9dc5;                       // FNV-1a 32
+  const mix = (b) => { h = ((h ^ b) * 0x01000193) >>> 0; };
+  const prefix = String(m.kind || '') + '|' + size;
+  for (let i = 0; i < prefix.length; i++) mix(prefix.charCodeAt(i) & 0xff);
+  for (const part of [head, tail]) {
+    if (!part) continue;
+    for (let i = 0; i < part.length; i++) mix(part[i]);
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
 function matIsBlob(r) { return !!(r && (r.blob || (r.images && r.images.length))); }
 
 // 统一 LRU：分文本/带 blob 两组，各留 MAT_MAX / MAT_BLOB_MAX 份。
@@ -3342,7 +3386,8 @@ async function cloudSyncOnce(opts) {
     // 大小未知（老桥/缺 size）一律按同名跳过，避免把云端文件删了重传。
     const remoteMap = new Map();
     for (const x of (Array.isArray(remote) ? remote : [])) {
-      if (typeof x === 'string') remoteMap.set(x, { size: 0, md5: '' });
+      // legacy = 200042 老桥的字符串条目：size/md5 都不知道，指纹也无从比 —— 继续按同名跳过
+      if (typeof x === 'string') remoteMap.set(x, { size: 0, md5: '', legacy: true });
       else if (x && x.name) remoteMap.set(String(x.name), { size: Number(x.size) || 0, md5: String(x.md5 || '') });
     }
     let mkdirDone = false;
@@ -3377,14 +3422,19 @@ async function cloudSyncOnce(opts) {
       const knownSize = remoteHit ? (Number(remoteHit.size) || 0) : 0;
       const sizeSame = !!remoteHit && (knownSize === 0 || knownSize === size);
       const md5Same = !!remoteHit && (!remoteHit.md5 || !localMd5 || remoteHit.md5 === localMd5);
-      if (remoteHit && sizeSame && md5Same) {
-        // 云端已经有同一份（大小/md5 都对得上，可能另一台设备传的）：只补清单，不重传
+      // §1：队列里记的是入队时的指纹；和上次写回的 cloud.fp 不一样 = 内容改了，必须重传。
+      // 老队列项没有 fp（升级前排的队）或老桥字符串条目（legacy）→ 保持既有口径，不重传整目录。
+      const fpOk = remoteHit && remoteHit.legacy ? true
+        : (!it.fp || (m.cloud && m.cloud.fp === it.fp));
+      if (remoteHit && sizeSame && md5Same && fpOk) {
+        // 云端已经有同一份（大小/md5/fp 都对得上，可能另一台设备传的）：只补清单，不重传
         if (!(await matGet(m.id).catch(() => null))) { await cloudqDel(it.id); skipped++; continue; }
         await matPut({
           ...m,
           cloud: {
             provider: 'baidu', docId, path: remotePath, name: fname, origName: m.name || '', size,
             kind: m.kind || '', md5: remoteHit.md5 || localMd5,
+            fp: it.fp || ((m.cloud && m.cloud.fp) || ''),
             uploadedAt: (m.cloud && m.cloud.uploadedAt) || Date.now(),
           },
         });
@@ -3405,12 +3455,14 @@ async function cloudSyncOnce(opts) {
         }
         // 上传期间材料被删掉：只清队列，别把书原地复活
         if (!(await matGet(m.id).catch(() => null))) { await cloudqDel(it.id); skipped++; continue; }
+        // 按「这次真正上传的本地字节」现算：排队后又被改过也能落对，不会多传一轮
+        const fpNow = await matFp(m);
         await matPut({
           ...m,
           cloud: {
             provider: 'baidu', docId, path: (up && up.path) || remotePath, name: fname,
             origName: m.name || '', size: (up && up.size) || size, md5: (up && up.md5) || '',
-            kind: m.kind || '',
+            kind: m.kind || '', fp: fpNow,
             uploadedAt: Date.now(),
           },
         });
@@ -3862,15 +3914,21 @@ function renderSettings() {
       + (recErr ? '；书记录同步失败：' + recErr : '');
   })();
   // §1.2 正文同步：失败原因常驻红字（别只 toast 一闪而过），成功给索引份数
+  // §2：再补「还剩 M 份待上传」；先同步画出旧文案，别让异步把设置页短暂清空。
   (function showTextsSync() {
     const el = $('#textsSync');
     if (!el) return;
     const err = String(settings.textsError || '');
     const big = Object.values(texts || {}).filter((x) => x && x.tooBig === true).length;
-    el.style.color = err ? '#b00020' : '';
-    el.textContent = err ? ('正文同步失败：' + err)
-      : '正文同步：本机索引 ' + Object.keys(texts || {}).length + ' 份'
-        + (big ? '（其中 ' + big + ' 份超限未上传）' : '');
+    const paint = (remain) => {
+      el.style.color = err ? '#b00020' : '';
+      el.textContent = err ? ('正文同步失败：' + err)
+        : '正文同步：本机索引 ' + Object.keys(texts || {}).length + ' 份'
+          + (big ? '（其中 ' + big + ' 份超限未上传）' : '')
+          + (remain ? '（还剩 ' + remain + ' 份待上传）' : '');
+    };
+    paint(0);
+    textsRemaining().then(paint).catch(() => {});
   })();
   showBundleInfo();
   showLearnerStatus();
@@ -5080,6 +5138,30 @@ async function syncRecords() {
 // 无原文件的材料（EPUB/DOCX/网页长文只有 chapters）百度通道不传，换设备就看不到。
 // 这里走 GitHub 通道按 docId 上传章节 JSON；**不传原始字节、不动百度队列**。
 const TEXT_MAX = 2 * 1024 * 1024;   // 单份正文 JSON 串长度上限（字符）
+const TEXT_UPLOAD_PER_RUN = 8;      // 2026-12-01 polish §2：每轮最多上传份数（顺序上传，书多别拖死一轮）
+
+/** §2 设置页用：有正文、无原文件、未超限、索引 savedAt/size 不一致的份数。 */
+async function textsRemaining() {
+  let mats = [];
+  try { mats = await matAll(); } catch { return 0; }
+  if (!window.ZSync) return 0;
+  let n = 0;
+  for (const m of mats) {
+    if (!m || m.tooBig || !Array.isArray(m.chapters) || !m.chapters.length) continue;
+    if (m.blob || m.images) continue;
+    const docId = (m.cloud && m.cloud.docId) || cloudDocId(m.id);
+    if (!docId || ZSync.matTombNewer(matDeleted, docId, Number(m.savedAt) || 0)) continue;
+    const savedAt = Number(m.savedAt) || 0;
+    const payload = { docId, key: m.id, name: m.name || '', kind: m.kind || '',
+                      savedAt, chapters: m.chapters };
+    const size = JSON.stringify(payload).length;
+    if (size > TEXT_MAX) continue;               // 超限不是「待上传」，与索引里的 tooBig 对齐
+    const cur = texts[docId];
+    if (!cur || Number(cur.savedAt) !== savedAt || Number(cur.size) !== size) n++;
+  }
+  return n;
+}
+
 async function syncTexts() {
   const me = currentPersonId(), ep = personEpoch;
   let mats = [];
@@ -5115,6 +5197,9 @@ async function syncTexts() {
     // 幂等：索引里 savedAt/size 都一样就不发 put（顺序上传，GitHub 有频控）
     const cur = texts[docId];
     if (cur && !cur.tooBig && Number(cur.savedAt) === savedAt && Number(cur.size) === size) continue;
+    // §2：一轮最多 8 份（失败也算一次尝试，免得 50 条全错时把 GitHub 打满）。
+    // 放在幂等/超限之后：没变的书不占名额；本轮已传的不回滚，下一轮从没传的继续。
+    if (uploaded + errs.length >= TEXT_UPLOAD_PER_RUN) break;
     if (currentPersonId() !== me || personEpoch !== ep) break;   // 切人了：别把 A 的正文写进 B 的目录
     try {
       const path = dir + '/texts/' + ZSync.safeName(docId) + '.json';
@@ -5124,7 +5209,7 @@ async function syncTexts() {
       uploaded++;
     } catch (err) {
       // 单条失败不拖累其他条，也不拖累书记录同步 —— 只记原因，下一轮重试
-      errs.push(docId + '：' + errText(err));
+      errs.push((m.name || docId) + '：' + errText(err));   // §2：人读得懂的书名，不要 docId 前缀
     }
   }
   settings.textsError = errs.join('；');                  // 成功（含一条都不用传）即清空
