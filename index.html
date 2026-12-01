@@ -103,6 +103,18 @@ h2{font-size:13px;color:var(--dim);font-weight:600;margin:18px 2px 8px;letter-sp
 label.f{display:block;font-size:12px;color:var(--dim);margin:14px 2px 5px}
 input.t{width:100%;background:var(--card);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:11px 12px;font-size:15px;font-family:inherit}
 .hint{font-size:12px;color:var(--dim);margin:6px 2px;line-height:1.6}
+/* 通用页面内联对话框：Aegis 里 JS 对话框是 no-op，统一走这里（2026-12-01）。
+   挂 body、z-index 高于阅读器全屏层；按钮最小 44px 触控高；不用 hover。 */
+.inline-dlg{position:fixed;inset:0;z-index:10050;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+.inline-card{background:var(--card);border:1px solid var(--line);border-radius:14px;width:min(440px,100%);max-height:86vh;overflow:auto;padding:18px}
+.inline-title{font-size:16px;font-weight:600;line-height:1.5;white-space:pre-line;word-break:break-word}
+.inline-slot{margin-top:10px}
+.inline-input{width:100%;min-height:44px;background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:11px 12px;font-size:15px;font-family:inherit}
+textarea.inline-input{min-height:96px;resize:vertical;line-height:1.5}
+.inline-dlg .hint{min-height:18px;color:var(--bad)}
+.inline-btns{margin-top:12px;flex-wrap:wrap}
+.inline-btns .btn{min-height:44px}
+.inline-btns .btn.danger{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
 .tag{display:inline-block;font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 8px;margin:2px 4px 0 0}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.25);border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}

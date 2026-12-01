@@ -94,8 +94,9 @@ function codeLines(src) {
 /** 返回 [{file, line, hit, raw}]；hit 为命中的写法（prompt( / confirm( / window.prompt( …） */
 function findJsDialogs(files) {
   const hits = [];
-  const bare = /(^|[^.\w$])(prompt|confirm)\s*\(/;
-  const viaWindow = /(window|self|globalThis|top|parent)\s*\.\s*(prompt|confirm)\s*\(/;
+  // 2026-12-01：再加 alert( —— 同样是 WebView 里的 no-op，现在恰好没人用，先拦住
+  const bare = /(^|[^.\w$])(prompt|confirm|alert)\s*\(/;
+  const viaWindow = /(window|self|globalThis|top|parent)\s*\.\s*(prompt|confirm|alert)\s*\(/;
   for (const f of files) {
     const p = path.join(ROOT, f);
     if (!fs.existsSync(p)) { hits.push({ file: f, line: 0, hit: '文件不存在', raw: '' }); continue; }
@@ -109,20 +110,10 @@ function findJsDialogs(files) {
   return hits;
 }
 
-// 既有欠账（js-dialogs 单，2026-11-30 二轮审明确「本轮不做」）。
-// 白名单是**会缩的**：哪天那 9 处修好了而没删条目，Gate 会以「已修但白名单未删」变红，
-// 逼着把条目删掉——不会悄悄留在那里给下一处同款 bug 打掩护。
-const DIALOG_DEBT = [
-  { file: 'app.js', sig: "prompt('书源变量", why: '书源变量 key=value' },
-  { file: 'app.js', sig: "prompt('跳到第几页", why: '阅读器跳页' },
-  { file: 'app.js', sig: "prompt('目录通常在前面几页", why: 'OCR 页范围' },
-  { file: 'app.js', sig: "prompt('跳到第几节", why: '阅读器跳节' },
-  { file: 'app.js', sig: 'typeof confirm !== ', why: '导入进度前预览确认' },
-  { file: 'app.js', sig: "confirm('从第 ", why: '连转多页确认' },
-  { file: 'app.js', sig: "confirm('清空全部书源？", why: '清空书源确认' },
-  { file: 'app.js', sig: "confirm('清空全部体检记录？", why: '清空体检记录确认' },
-  { file: 'app.js', sig: "confirm('删除 ' + bad.length", why: '删除不可用书源确认' },
-];
+// 既有欠账：2026-12-01 js-dialogs 单已把 9 处全改成页面内联，白名单清空。
+// 数组与 staleDebt 逻辑保留：以后再引入同类调用，Gate 直接红；哪天有人偷偷把旧调用
+// 加回来又顺手补白名单，也会因为「新增」以外的口径对不上而暴露。
+const DIALOG_DEBT = [];
 
 // ── 静态服务器（不起 python，少一个依赖）──────────────
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
@@ -232,6 +223,7 @@ ${filler}
 
   fs.writeFileSync(path.join(TMP, 'smoke-nofont.pdf'), makeNoFontPdf());
   fs.writeFileSync(path.join(TMP, 'smoke-outline.pdf'), makeOutlinePdf());
+  fs.writeFileSync(path.join(TMP, 'smoke-jump.pdf'), makeMultiPagePdf(5));
   // 基线修复：没有 --pdf 参数时也要有一份带文字层的 PDF，否则 P 项必定 FAIL
   if (pdfPath) fs.copyFileSync(pdfPath, path.join(TMP, 'smoke.pdf'));
   else fs.writeFileSync(path.join(TMP, 'smoke.pdf'), makeTextPdf());
@@ -268,6 +260,38 @@ function makeTextPdf() {
   for (const off of offsets) out += String(off).padStart(10, '0') + ' 00000 n' + NL;
   out += 'trailer' + NL + '<< /Size ' + (objs.length + 1) + ' /Root 1 0 R >>' + NL;
   out += 'startxref' + NL + xref + NL + '%%EOF' + NL;
+  return Buffer.from(out, 'latin1');
+}
+
+// 多页 PDF：跳页用例要能真的跳到第 3 页（默认 smoke.pdf 只有 2 页，跳不过去）
+function makeMultiPagePdf(n) {
+  const NL = String.fromCharCode(10);
+  const content = 'BT /F1 12 Tf 40 250 Td (Jump fixture page) Tj ET';
+  const fontNum = 3 + n;
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [' + Array.from({ length: n }, (_, i) => (3 + i) + ' 0 R').join(' ')
+      + '] /Count ' + n + ' >>',
+  ];
+  for (let i = 0; i < n; i++) {
+    objs.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 460 320] '
+      + '/Resources << /Font << /F1 ' + fontNum + ' 0 R >> >> /Contents ' + (4 + n + i) + ' 0 R >>');
+  }
+  objs.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  for (let i = 0; i < n; i++) {
+    objs.push('<< /Length ' + content.length + ' >>' + NL + 'stream' + NL + content + NL + 'endstream');
+  }
+  let out = '%PDF-1.7' + NL;
+  const offsets = [];
+  objs.forEach((body, i) => {
+    offsets.push(out.length);
+    out += (i + 1) + ' 0 obj' + NL + body + NL + 'endobj' + NL;
+  });
+  const xref = out.length;
+  out += 'xref' + NL + '0 ' + (objs.length + 1) + NL + '0000000000 65535 f' + NL;
+  for (const off of offsets) out += String(off).padStart(10, '0') + ' 00000 n' + NL;
+  out += 'trailer' + NL + '<< /Size ' + (objs.length + 1) + ' /Root 1 0 R >>' + NL
+    + 'startxref' + NL + xref + NL + '%%EOF' + NL;
   return Buffer.from(out, 'latin1');
 }
 
@@ -357,7 +381,7 @@ function encodeGbk(str) {
 
 // ── 极简 CDP 客户端（node 24 自带 WebSocket）─────────
 class CDP {
-  constructor(ws) { this.ws = ws; this.id = 0; this.pend = new Map(); }
+  constructor(ws) { this.ws = ws; this.id = 0; this.pend = new Map(); this.dialogs = 0; }
   static async launch(profile) {
     const proc = spawn(EDGE, ['--headless=new', '--remote-debugging-port=9339', `--user-data-dir=${profile}`,
       '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
@@ -373,6 +397,13 @@ class CDP {
     c.proc = proc;
     ws.onmessage = (ev) => {
       const m = JSON.parse(ev.data);
+      // 页面里真弹了原生对话框：自动驳回（= WebView 的 no-op 行为），并计数。
+      // 这样「旧代码又冒出 confirm()」会以断言失败/计数可见的方式暴露，而不是把整份 smoke 挂住。
+      if (!m.id && m.method === 'Page.javascriptDialogOpening') {
+        c.dialogs++;
+        c.send('Page.handleJavaScriptDialog', { accept: false }, m.sessionId).catch(() => {});
+        return;
+      }
       const p = m.id && c.pend.get(m.id);
       if (!p) return;
       c.pend.delete(m.id);
@@ -430,22 +461,27 @@ class CDP {
     "const a = prompt('裸调用');",
     "if (!confirm('裸 confirm')) return;",
     "const b = window.prompt('window 形式');",
+    'alert("裸 alert");',
+    'window.alert("window alert");',
     "const c = ev.prompt();                 // 属性调用不算（不是对话框）",
     'const d = `字符串里的 prompt( 只是文字`;',
   ].join('\n'));
   const selfHits = findJsDialogs([gateFixture]);
-  const selfOk = selfHits.length === 3
+  // 自检要能证明「新引入一处 prompt/confirm/alert 就被抓住」，不是永远绿的摆设
+  const selfOk = selfHits.length === 5
     && selfHits.some((h) => h.line === 3 && h.hit === 'prompt(')
     && selfHits.some((h) => h.line === 4 && h.hit === 'confirm(')
-    && selfHits.some((h) => h.line === 5 && /window\.prompt/.test(h.hit));
-  check('静态 Gate 自检：裸/window 形式都抓到，注释、ev.prompt()、字符串字样都不误报',
+    && selfHits.some((h) => h.line === 5 && /window\.prompt/.test(h.hit))
+    && selfHits.some((h) => h.line === 6 && h.hit === 'alert(')
+    && selfHits.some((h) => h.line === 7 && /window\.alert/.test(h.hit));
+  check('静态 Gate 自检：裸/window 形式的 prompt/confirm/alert 都抓到，注释、ev.prompt()、字符串字样不误报',
     selfOk, { hits: selfHits });
   try { fs.unlinkSync(path.join(ROOT, gateFixture)); } catch { /* 留着也无害 */ }
 
   const dialogHits = findJsDialogs(['app.js', 'conv.js', 'sync.js']);
   const newDialogs = dialogHits.filter((h) => !DIALOG_DEBT.some((d) => d.file === h.file && h.raw.includes(d.sig)));
   const staleDebt = DIALOG_DEBT.filter((d) => !dialogHits.some((h) => h.file === d.file && h.raw.includes(d.sig)));
-  check(`静态 Gate：app.js/conv.js/sync.js 除注释外无新增 prompt(/confirm(（已知欠账 ${DIALOG_DEBT.length} 处，js-dialogs 单）`,
+  check(`静态 Gate：app.js/conv.js/sync.js 除注释外无 prompt(/confirm(/alert(（欠账 ${DIALOG_DEBT.length} 处）`,
     newDialogs.length === 0 && staleDebt.length === 0,
     { 新增: newDialogs, 已修但白名单未删: staleDebt });
 
@@ -3254,10 +3290,350 @@ class CDP {
     check('云端书库 ④b 电脑端云端书库：只给网盘链接、不给下载按钮，并写清不能直接下',
       cq4.dl === 0 && cq4.links.length === 1 && cq4.tip === true
         && /pan\.baidu\.com\/disk\/main#\/index\?category=all&path=/.test(cq4.link || ''), cq4);
+
+    // ── 2026-12-01 js-dialogs：通用内联对话框（9 处替代者）──────────
+    // 真机上 JS 对话框是 no-op；下面这些用例全靠 #inlineDlg 的固定 id 驱动，
+    // 旧代码会弹原生对话框 → 页面里根本没有这些节点 → 必挂。
+    const dlgHelper = await probe('内联对话框 helper', `
+      const out = {};
+      const p1 = inlineAsk({ title: '标题一', value: 'abc' });
+      const root = document.getElementById('inlineDlg');
+      out.ids = ['inlineDlg','inlineDlgTitle','inlineDlgInput','inlineDlgOk','inlineDlgCancel','inlineDlgErr']
+        .every((id) => !!document.getElementById(id));
+      out.title = document.getElementById('inlineDlgTitle').textContent;
+      out.prefill = document.getElementById('inlineDlgInput').value;
+      out.focusEdit = document.activeElement && document.activeElement.id;
+      // 单例：开第二个 → 第一个按「取消」结算（Promise 不留悬挂）
+      const p2 = inlineAsk({ title: '标题二', multiline: true, value: 'line1' });
+      out.first = await p1;
+      out.singleton = document.querySelectorAll('#inlineDlg').length;
+      out.textarea = document.getElementById('inlineDlgInput').tagName;
+      // 多行普通回车 = 换行（不结算）；Ctrl+Enter = 确定
+      const ta = document.getElementById('inlineDlgInput');
+      ta.value = 'a';
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      out.afterPlainEnter = !!document.getElementById('inlineDlg');
+      ta.value = 'a' + String.fromCharCode(10) + 'b';
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+      out.multiline = await p2;
+      out.closed = !document.getElementById('inlineDlg');
+      // 单行 Enter 确定；空串确定 ≠ 取消
+      const p3 = inlineAsk({ title: '空串' });
+      document.getElementById('inlineDlgInput').value = '';
+      document.getElementById('inlineDlgOk').click();
+      out.emptyStr = await p3;
+      // Esc 取消
+      const p4 = inlineAsk({ title: '取消我' });
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      out.esc = await p4;
+      // confirm：无输入框、危险样式、默认焦点在取消、按钮 ≥44px
+      const p5 = inlineConfirm({ title: '危险', danger: true, okText: '清空' });
+      out.noInput = !document.getElementById('inlineDlgInput');
+      out.okText = document.getElementById('inlineDlgOk').textContent;
+      out.danger = document.getElementById('inlineDlgOk').classList.contains('danger');
+      out.focusDanger = document.activeElement && document.activeElement.id;
+      out.btnH = Math.round(document.getElementById('inlineDlgOk').getBoundingClientRect().height);
+      document.getElementById('inlineDlgCancel').click();
+      out.cancelBool = await p5;
+      // 危险确认默认焦点在「取消」：此时回车必须=取消（不能把习惯性回车变成「清空」）
+      const p6 = inlineConfirm({ title: '危险回车', danger: true });
+      out.enterFocus = document.activeElement && document.activeElement.id;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      out.enterOnCancel = await p6;
+      out.closedAfterEnter = !document.getElementById('inlineDlg');
+      return out;
+    `);
+    check('内联对话框 helper：DOM 契约 / 单例 / Enter·Esc·Ctrl+Enter / 空串≠取消 / 危险默认焦点+44px',
+      dlgHelper.ids === true && dlgHelper.title === '标题一' && dlgHelper.prefill === 'abc'
+        && dlgHelper.focusEdit === 'inlineDlgInput' && dlgHelper.first === null
+        && dlgHelper.singleton === 1 && dlgHelper.textarea === 'TEXTAREA'
+        && dlgHelper.afterPlainEnter === true && dlgHelper.multiline === 'a' + String.fromCharCode(10) + 'b'
+        && dlgHelper.closed === true && dlgHelper.emptyStr === '' && dlgHelper.esc === null
+        && dlgHelper.noInput === true && dlgHelper.okText === '清空' && dlgHelper.danger === true
+        && dlgHelper.focusDanger === 'inlineDlgCancel' && dlgHelper.btnH >= 44
+        && dlgHelper.cancelBool === false
+        && dlgHelper.enterFocus === 'inlineDlgCancel' && dlgHelper.enterOnCancel === false
+        && dlgHelper.closedAfterEnter === true, dlgHelper);
+
+    const jump = await probe('跳页 / 跳节', `
+      const out = {};
+      // ① PDF 目录「跳到第…页」：预填当前页；非法留在对话框；填 3 回车 → 真跳到 3
+      state.tab = 'reader'; render();
+      const b = await (await fetch('${base}smoke-jump.pdf')).blob();
+      await openPdfFile(new File([b], 'jump.pdf'));
+      await new Promise((r) => setTimeout(r, 1200));
+      RDR.page = 2;
+      await showOutline();
+      await new Promise((r) => setTimeout(r, 200));
+      out.total = RDR.total;
+      out.hasPageBtn = !!document.getElementById('ocPage');
+      document.getElementById('ocPage').click();
+      await new Promise((r) => setTimeout(r, 80));
+      out.shown = !!document.getElementById('inlineDlg');
+      out.prefillPage = document.getElementById('inlineDlgInput').value;
+      document.getElementById('inlineDlgInput').value = '99';
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 60));
+      out.pageErr = document.getElementById('inlineDlgErr').textContent;
+      out.stillOpen = !!document.getElementById('inlineDlg');
+      document.getElementById('inlineDlgInput').value = '3';
+      document.getElementById('inlineDlgInput').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 700));
+      out.page = RDR.page;
+
+      // ② 文本书目录「跳到第几节」：填 2 确定 → 第 2 节标题出现
+      const t = await (await fetch('${base}smoke-gbk.txt')).blob();
+      await openTextBook(new File([t], 'jump.txt'));
+      await new Promise((r) => setTimeout(r, 500));
+      RDR.book.chapters = [
+        { title: '第一节 河流', text: '第一节的正文，用来验证跳节前的状态。'.repeat(4) },
+        { title: '第二节 铁桥', text: '第二节的正文，用来验证跳节到位。'.repeat(4) },
+        { title: '第三节 雨季', text: '第三节的正文，用来验证跳节到位。'.repeat(4) },
+      ];
+      RDR.ch = 0;
+      showBookToc();
+      await new Promise((r) => setTimeout(r, 120));
+      document.getElementById('tocJump').click();
+      await new Promise((r) => setTimeout(r, 80));
+      out.prefillCh = document.getElementById('inlineDlgInput').value;
+      document.getElementById('inlineDlgInput').value = '2';
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 300));
+      out.ch = RDR.ch;
+      out.chTitleShown = (view.textContent || '').indexOf('第二节 铁桥') >= 0;
+      return out;
+    `);
+    check('PDF 目录「跳到第…页」：内联框出现/预填当前页/非法不关窗/填 3 回车真跳到 3',
+      jump.total === 5 && jump.hasPageBtn === true && jump.shown === true
+        && jump.prefillPage === '2' && !!jump.pageErr && jump.stillOpen === true && jump.page === 3, jump);
+    check('文本书目录「跳到第几节」：预填当前节、填 2 确定后第 2 节标题出现',
+      jump.prefillCh === '1' && jump.ch === 1 && jump.chTitleShown === true, jump);
+
+    const ocrDlg = await probe('OCR 页范围 / 连转多页', `
+      const out = {};
+      const txt = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
+      // ③ OCR 页范围：预填 1-N；输 abc 确定 → 错误行有字且对话框不关；取消 → 不进 OCR
+      state.tab = 'reader'; render();
+      // 用 5 页夹具：smoke.pdf 只有 1 页，连转按钮的 last > from 不成立，根本不会弹确认框
+      const b = await (await fetch('${base}smoke-jump.pdf')).blob();
+      await openPdfFile(new File([b], 'ocr.pdf'));
+      await new Promise((r) => setTimeout(r, 900));
+      const oldEnsure = ensureTesseract;
+      out.entered = false;
+      ensureTesseract = async () => { out.entered = true; throw new Error('不该进 OCR'); };
+      const p1 = ocrOutlineDraft();
+      await new Promise((r) => setTimeout(r, 80));
+      out.prefill = document.getElementById('inlineDlgInput').value;
+      document.getElementById('inlineDlgInput').value = 'abc';
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 60));
+      out.err = txt('inlineDlgErr');
+      out.stillOpen = !!document.getElementById('inlineDlg');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await p1;
+      out.spinner = !!document.getElementById('ocrTocTip');
+      ensureTesseract = oldEnsure;
+
+      // ⑤ 连转多页：文案含「从第 X 页开始，连转 N 页」；取消 → 不建 worker/无 spinner；确定 → 启动
+      RDR.page = 1; ocrBusy = false;
+      const statuses = [];
+      const oldStatus = ocrStatus, oldHi = renderHiResPageCanvas;
+      ocrStatus = (s) => { statuses.push(s); };
+      renderHiResPageCanvas = async () => null;
+      out.hasPdf = !!RDR.pdf; out.total2 = RDR.total; out.busy2 = ocrBusy;
+      const p2 = ocrAllPages();
+      await new Promise((r) => setTimeout(r, 80));
+      out.dlgAtAll = !!document.getElementById('inlineDlg');
+      out.allTitle = txt('inlineDlgTitle');
+      document.getElementById('inlineDlgCancel').click();
+      await p2;
+      out.busyAfterCancel = ocrBusy;
+      out.statusAfterCancel = statuses.length;
+      const p3 = ocrAllPages();
+      await new Promise((r) => setTimeout(r, 80));
+      document.getElementById('inlineDlgOk').click();
+      await p3;
+      out.statusAfterOk = statuses.length;
+      ocrStatus = oldStatus; renderHiResPageCanvas = oldHi;
+      return out;
+    `);
+    check('OCR 页范围：预填 1-N、输 abc 留在对话框并写 #inlineDlgErr、取消不进 OCR',
+      ocrDlg.prefill === '1-5' && !!ocrDlg.err && ocrDlg.stillOpen === true
+        && ocrDlg.entered === false && ocrDlg.spinner === false, ocrDlg);
+    check('连转多页：文案带从第 X 页起连转 N 页、取消不建 worker、确定才启动',
+      /从第 1 页开始，连转 5 页/.test(ocrDlg.allTitle || '') && ocrDlg.busyAfterCancel === false
+        && ocrDlg.statusAfterCancel === 0 && ocrDlg.statusAfterOk > 0, ocrDlg);
+
+    const srcVars = await probe('书源变量', `
+      const out = {};
+      const oldSources = sources;
+      sources = [{ bookSourceName: '登录源', bookSourceUrl: 'https://login.example',
+                   url: 'https://login.example', raw: '{}' }];
+      saveJSON(LS.sources, sources);
+      const cbs = [];
+      let setArgs = null, setCount = 0;
+      window.zenus = {
+        postMessage(raw) {
+          const m = JSON.parse(raw);
+          let data = {};
+          if (m.cmd === 'loginVars') data = { vars: 'JWT=old' };
+          else if (m.cmd === 'sourceVarsSet') { setArgs = m.args; setCount++; data = 2; }
+          cbs.forEach((cb) => cb({ data: JSON.stringify({ id: m.id, ok: true, data }) }));
+        },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); },
+      };
+      CTRL = null;
+      const p1 = editSourceVars(0);
+      await new Promise((r) => setTimeout(r, 140));
+      out.prefill = document.getElementById('inlineDlgInput').value;
+      out.multiline = document.getElementById('inlineDlgInput').tagName;
+      document.getElementById('inlineDlgInput').value = 'JWT=new' + String.fromCharCode(10) + 'K=V';
+      document.getElementById('inlineDlgOk').click();
+      await p1;
+      out.setArgs = setArgs;
+      // 取消 = 不调 sourceVarsSet
+      const p2 = editSourceVars(0);
+      await new Promise((r) => setTimeout(r, 120));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await p2;
+      out.count = setCount;
+      window.zenus = undefined; CTRL = null;
+      sources = oldSources; saveJSON(LS.sources, sources);
+      return out;
+    `);
+    check('书源变量：多行框预填旧值、确定把 vars 交给桥；取消不发 sourceVarsSet',
+      srcVars.prefill === 'JWT=old' && srcVars.multiline === 'TEXTAREA'
+        && !!srcVars.setArgs && srcVars.setArgs.url === 'https://login.example'
+        && srcVars.setArgs.vars === 'JWT=new' + String.fromCharCode(10) + 'K=V'
+        && srcVars.count === 1, srcVars);
+
+    const srcConfirm = await probe('书源危险动作确认', `
+      const out = {};
+      const txt = (id) => { const e = document.getElementById(id); return e ? e.textContent : null; };
+      const oldSources = sources, oldTest = Object.assign({}, SRC_TEST);
+      sources = [
+        { bookSourceName: 'A', bookSourceUrl: 'https://ok.example', url: 'https://ok.example', raw: '{}' },
+        { bookSourceName: 'B', bookSourceUrl: 'https://bad1.example', url: 'https://bad1.example', raw: '{}' },
+        { bookSourceName: 'C', bookSourceUrl: 'https://bad2.example', url: 'https://bad2.example', raw: '{}' },
+      ];
+      saveJSON(LS.sources, sources);
+      Object.keys(SRC_TEST).forEach((k) => delete SRC_TEST[k]);
+      SRC_TEST['https://bad1.example'] = { ok: false, stage: '搜索' };
+      SRC_TEST['https://bad2.example'] = { ok: false, stage: '目录' };
+      renderSourceManager();
+      await new Promise((r) => setTimeout(r, 80));
+      // ⑥ 清空全部书源：取消不变；确定清空
+      document.getElementById('srcReset').click();
+      await new Promise((r) => setTimeout(r, 70));
+      out.dlgAfterResetClick = !!document.getElementById('inlineDlg');
+      out.clearTitle = txt('inlineDlgTitle');
+      out.clearDanger = document.getElementById('inlineDlgOk').classList.contains('danger');
+      document.getElementById('inlineDlgCancel').click();
+      await new Promise((r) => setTimeout(r, 120));
+      out.clearCancel = sources.length;
+      document.getElementById('srcReset').click();
+      await new Promise((r) => setTimeout(r, 70));
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 200));
+      out.clearOk = sources.length;
+
+      // ⑦ 清空体检记录：文案保留「从第一个源重跑」，取消/确定都生效
+      SRC_TEST['https://ok.example'] = { ok: true, stage: '正文' };
+      renderSourceManager();
+      await new Promise((r) => setTimeout(r, 80));
+      document.getElementById('srcTestReset').click();
+      await new Promise((r) => setTimeout(r, 70));
+      out.testTitle = txt('inlineDlgTitle');
+      document.getElementById('inlineDlgCancel').click();
+      await new Promise((r) => setTimeout(r, 120));
+      out.testCancel = Object.keys(SRC_TEST).length;
+      document.getElementById('srcTestReset').click();
+      await new Promise((r) => setTimeout(r, 70));
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 200));
+      out.testOk = Object.keys(SRC_TEST).length;
+
+      // ⑧ 删除不可用书源：文案带实际数量 2；确定只删坏源
+      sources = oldSources.slice();
+      saveJSON(LS.sources, sources);
+      sources = [
+        { bookSourceName: 'A', bookSourceUrl: 'https://ok.example', url: 'https://ok.example', raw: '{}' },
+        { bookSourceName: 'B', bookSourceUrl: 'https://bad1.example', url: 'https://bad1.example', raw: '{}' },
+        { bookSourceName: 'C', bookSourceUrl: 'https://bad2.example', url: 'https://bad2.example', raw: '{}' },
+      ];
+      saveJSON(LS.sources, sources);
+      Object.keys(SRC_TEST).forEach((k) => delete SRC_TEST[k]);
+      SRC_TEST['https://bad1.example'] = { ok: false };
+      SRC_TEST['https://bad2.example'] = { ok: false };
+      renderSourceManager();
+      await new Promise((r) => setTimeout(r, 80));
+      document.getElementById('srcDelBad').click();
+      await new Promise((r) => setTimeout(r, 70));
+      out.delBadTitle = txt('inlineDlgTitle');
+      document.getElementById('inlineDlgCancel').click();
+      await new Promise((r) => setTimeout(r, 120));
+      out.delBadCancel = sources.length;
+      document.getElementById('srcDelBad').click();
+      await new Promise((r) => setTimeout(r, 70));
+      document.getElementById('inlineDlgOk').click();
+      await new Promise((r) => setTimeout(r, 200));
+      out.delBadOk = sources.length;
+
+      sources = oldSources; saveJSON(LS.sources, sources);
+      Object.keys(SRC_TEST).forEach((k) => delete SRC_TEST[k]);
+      Object.assign(SRC_TEST, oldTest);
+      return out;
+    `);
+    check('清空全部书源：取消源数不变、确定真清空，危险样式 + 不可撤销文案',
+      /不可撤销/.test(srcConfirm.clearTitle || '') && srcConfirm.clearDanger === true
+        && srcConfirm.clearCancel === 3 && srcConfirm.clearOk === 0, srcConfirm);
+    check('清空体检记录：保留「从第一个源重跑」文案，取消不清、确定真清',
+      /从第一个源重跑/.test(srcConfirm.testTitle || '') && srcConfirm.testCancel === 3
+        && srcConfirm.testOk === 0, srcConfirm);
+    check('删除不可用书源：确认框带实际数量 2，取消不删、确定只删坏源',
+      /2 个不可用书源/.test(srcConfirm.delBadTitle || '') && srcConfirm.delBadCancel === 3
+        && srcConfirm.delBadOk === 1, srcConfirm);
+
+    const importDlg = await probe('导入进度预览', `
+      const out = {};
+      const origDry = dryRunBundle, origApply = applyBundle;
+      dryRunBundle = () => ({ added: 3, merged: 2, skipped: 1 });
+      let applied = 0;
+      applyBundle = async () => { applied++; return { added: 3, merged: 2, backupKey: 'smoke-bk' }; };
+      state.tab = 'settings'; renderSettings();
+      const f = new File([JSON.stringify({})], 'bundle.json', { type: 'application/json' });
+      const inp = document.getElementById('fileProg');
+      const p1 = inp.onchange({ target: { files: [f] } });
+      await new Promise((r) => setTimeout(r, 90));
+      out.title = document.getElementById('inlineDlgTitle').textContent;
+      document.getElementById('inlineDlgCancel').click();
+      await p1;
+      out.cancel = applied;
+      const p2 = inp.onchange({ target: { files: [f] } });
+      await new Promise((r) => setTimeout(r, 90));
+      document.getElementById('inlineDlgOk').click();
+      await p2;
+      out.ok = applied;
+      dryRunBundle = origDry; applyBundle = origApply;
+      return out;
+    `);
+    check('导入进度预览：确认框显示新增/合并/跳过，取消不应用、确定才应用',
+      /新增 3 \/ 合并 2 \/ 跳过 1/.test(importDlg.title || '')
+        && importDlg.cancel === 0 && importDlg.ok === 1, importDlg);
+
+    // 收尾：别把页面留在阅读器/对话框上（后续只有静态检查了，但保持干净）
+    await cdp.eval(`
+      if (__inlineState) { const st = __inlineTeardown(); if (st && st.finish) st.finish(st.cancelValue); }
+      resetBook(); state.tab = 'shelf'; render(); return true;
+    `);
   } finally {
     cdp.close();
     srv.close();
   }
+
+  // 全程不该出现原生对话框：一旦出现，说明又有代码走了 prompt/confirm/alert
+  // （App 的 WebView 里它们是 no-op → 点了没反应）。这条是静态 Gate 的运行期补充。
+  check('冒烟全程未触发原生 JS 对话框（出现即回归）', cdp.dialogs === 0, { dialogs: cdp.dialogs });
 
   // 内容包自检（数学题重算 / 五十音 / 选择题唯一答案）
   try {

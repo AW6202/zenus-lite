@@ -4005,8 +4005,10 @@ function renderSettings() {
     try {
       const data = JSON.parse(await f.text());
       const plan = dryRunBundle(data);   // 先 dry-run；任何校验失败都停在导入前
-      const ok = (typeof confirm !== 'function') || confirm(
-        `导入预览：新增 ${plan.added} / 合并 ${plan.merged} / 跳过 ${plan.skipped}。执行前会备份旧数据，继续？`);
+      const ok = await inlineConfirm({
+        title: `导入预览：新增 ${plan.added} / 合并 ${plan.merged} / 跳过 ${plan.skipped}。执行前会备份旧数据，继续？`,
+        okText: '继续导入',
+      });
       if (!ok) return;
       const r = await applyBundle(data, plan);
       toast(`导入完成：新增 ${r.added} / 合并 ${r.merged}；备份 ${r.backupKey}`);
@@ -4326,7 +4328,129 @@ function toast(msg) {
   setTimeout(() => d.remove(), 2200);
 }
 
+// ── 通用页面内联对话框（2026-12-01，替掉 9 处 JS 对话框）──────────
+// Aegis Browser 的 WebChromeClient 没 override onJsPrompt/onJsConfirm/onJsAlert：
+// prompt() 回 null、confirm() 回 false、alert() 不显示 —— 手机上「点了没反应」，
+// 而且不抛错、日志里也没有。所以凡是要问用户，一律走页面内联这一套。
+// 挂在 document.body 而不是 #view：render()/renderSourceManager() 怎么写 innerHTML
+// 都动不到它，不会留下「开着却点不动」的残影（任务单 §2.2）。
+// DOM 契约（smoke 按这些 id 驱动）：#inlineDlg / #inlineDlgTitle / #inlineDlgInput
+// （confirm 时不创建）/ #inlineDlgOk / #inlineDlgCancel / #inlineDlgErr。
+let __inlineState = null;      // 单例：同时只准一个，开第二个把前一个按「取消」结算
+let __inlineKeyHandler = null;
 
+function __inlineTeardown() {
+  if (__inlineKeyHandler) {
+    document.removeEventListener('keydown', __inlineKeyHandler, true);
+    __inlineKeyHandler = null;
+  }
+  const root = document.getElementById('inlineDlg');
+  if (root) root.remove();
+  const st = __inlineState;
+  __inlineState = null;
+  return st;
+}
+
+function __inlineOpen(opts, isAsk) {
+  // 单例：前一个必须落地（否则 Promise 永远挂着），且按它自己的「取消」值结算
+  if (__inlineState) {
+    const prev = __inlineTeardown();
+    if (prev && prev.finish) prev.finish(prev.cancelValue);
+  }
+  const o = opts || {};
+  return new Promise((resolve) => {
+    const root = document.createElement('div');
+    root.id = 'inlineDlg';
+    root.className = 'inline-dlg';
+    root.innerHTML = '<div class="inline-card" role="dialog" aria-modal="true">'
+      + '<div class="inline-title" id="inlineDlgTitle"></div>'
+      + '<div class="inline-slot" id="inlineDlgSlot"></div>'
+      + '<div class="hint" id="inlineDlgErr"></div>'
+      + '<div class="row inline-btns">'
+      + '<button class="btn ghost" id="inlineDlgCancel">取消</button>'
+      + '<button class="btn primary" id="inlineDlgOk">确定</button>'
+      + '</div></div>';
+    document.body.appendChild(root);
+
+    const titleEl = root.querySelector('#inlineDlgTitle');
+    const errEl = root.querySelector('#inlineDlgErr');
+    const okEl = root.querySelector('#inlineDlgOk');
+    const cancelEl = root.querySelector('#inlineDlgCancel');
+    titleEl.textContent = String(o.title || '');
+    okEl.textContent = o.okText || '确定';
+    cancelEl.textContent = o.cancelText || '取消';
+    if (o.danger) okEl.classList.add('danger');   // 危险动作：警示色 + 默认焦点落在取消
+
+    let input = null;
+    if (isAsk) {
+      input = document.createElement(o.multiline ? 'textarea' : 'input');
+      input.id = 'inlineDlgInput';
+      input.className = 'inline-input';
+      if (!o.multiline && o.inputmode) input.setAttribute('inputmode', String(o.inputmode));
+      if (o.multiline) { input.rows = 4; input.placeholder = '每行一项'; }
+      input.value = o.value == null ? '' : String(o.value);
+      root.querySelector('#inlineDlgSlot').appendChild(input);
+    }
+
+    const st = {
+      cancelValue: isAsk ? null : false,   // 取消 ≠ 空串：书源变量清空是合法操作
+      finish: null,
+      multiline: !!o.multiline,
+      validate: typeof o.validate === 'function' ? o.validate : null,
+    };
+    let done = false;
+    st.finish = (v) => {
+      if (done) return;
+      done = true;
+      __inlineTeardown();
+      resolve(v);
+    };
+    __inlineState = st;
+
+    const submit = () => {
+      if (__inlineState !== st) return;
+      const v = isAsk ? (input ? input.value : '') : true;
+      if (st.validate) {
+        let err = null;
+        try { err = st.validate(v); } catch (e) { err = String(e && e.message || e); }
+        if (err) {
+          errEl.textContent = String(err);
+          try { if (input) input.focus(); } catch { /* 焦点丢了也能点按钮 */ }
+          return;                 // 校验失败：对话框不关，错误写在 #inlineDlgErr
+        }
+      }
+      st.finish(v);
+    };
+    okEl.onclick = submit;
+    cancelEl.onclick = () => st.finish(st.cancelValue);
+
+    __inlineKeyHandler = (e) => {
+      if (__inlineState !== st) return;
+      if (e.key === 'Escape') { e.preventDefault(); st.finish(st.cancelValue); return; }
+      if (e.key === 'Enter') {
+        // 多行：普通回车换行；Ctrl/Cmd+Enter 才确定（跟聊天输入框一致）
+        if (isAsk && st.multiline && !(e.ctrlKey || e.metaKey)) return;
+        e.preventDefault();
+        // 焦点在「取消」上（危险动作的默认焦点）：回车就是取消。
+        // 不这么写的话，习惯性回车会把「清空书源」这类不可撤销动作直接确认掉（2026-12-01 审）。
+        if (document.activeElement === cancelEl) { st.finish(st.cancelValue); return; }
+        submit();
+      }
+    };
+    document.addEventListener('keydown', __inlineKeyHandler, true);
+
+    try {
+      if (o.danger) cancelEl.focus();
+      else if (input) { input.focus(); if (input.select) input.select(); }
+      else okEl.focus();
+    } catch { /* 无焦点也能点按钮 */ }
+  });
+}
+
+/** 返回 Promise<string|null>；null = 取消，'' 是用户确定清空。 */
+function inlineAsk(opts) { return __inlineOpen(opts, true); }
+/** 返回 Promise<boolean>；true = 确定。 */
+function inlineConfirm(opts) { return __inlineOpen(opts, false); }
 
 // ── 跨设备同步（GitHub 私有仓，按设备分文件）──────────
 // 每个设备只写 devices/<自己>.json，读取时合并 → 写操作永不冲突
@@ -6212,7 +6336,10 @@ async function ocrAllPages() {
   if (ocrBusy || !RDR.pdf) return;
   const from = RDR.page;
   const last = Math.min(RDR.total, from + 9);
-  if (last > from && !confirm('从第 ' + from + ' 页开始，连转 ' + (last - from + 1) + ' 页？\n每页几秒；抽不完整会如实标红。')) return;
+  if (last > from && !(await inlineConfirm({
+    title: '从第 ' + from + ' 页开始，连转 ' + (last - from + 1) + ' 页？\n每页几秒；抽不完整会如实标红。',
+    okText: '开始连转',
+  }))) return;
   // 全转是 WebView 里的长任务：息屏/切后台会被冻结，转一半就停。先申请屏幕常亮，
   // 并在结束时释放。浏览器不支持就照常转，只是别锁屏。
   let wake = null;
@@ -7318,7 +7445,7 @@ function renderSourceManager() {
     renderSourceManager();
   };
   document.getElementById('srcReset').onclick = async () => {
-    if (!confirm('清空全部书源？不可撤销。')) return;
+    if (!(await inlineConfirm({ title: '清空全部书源？不可撤销。', okText: '清空', danger: true }))) return;
     await srcClearAll();
     toast('已清空');
     renderSourceManager();
@@ -7328,7 +7455,11 @@ function renderSourceManager() {
   document.getElementById('srcDelBad').onclick = () => deleteBadSources();
   document.getElementById('srcExport').onclick = () => exportSourceMatrix();
   document.getElementById('srcTestReset').onclick = async () => {
-    if (!confirm('清空全部体检记录？下次「测试全部」会从第一个源重跑。')) return;
+    if (!(await inlineConfirm({
+      title: '清空全部体检记录？下次「测试全部」会从第一个源重跑。',
+      okText: '清空',
+      danger: true,
+    }))) return;
     await srcTestClear();
     toast('体检记录已清空');
     renderSourceManager();
@@ -7797,7 +7928,13 @@ async function editSourceVars(i) {
     const r = await nativeCall('loginVars', { url: src.url }, 6000);
     cur = (r && r.vars) || '';
   } catch { /* 没登录过就是空 */ }
-  const v = prompt('书源变量：每行 key=value；只有一串 JWT/token 就直接粘（整串当变量）', cur);
+  // 多行内联：取消 = 什么都不做；空串确定 = 清空变量（原逻辑如此，保留）
+  const v = await inlineAsk({
+    title: '书源变量：每行 key=value；只有一串 JWT/token 就直接粘（整串当变量）',
+    value: cur,
+    multiline: true,
+    okText: '保存',
+  });
   if (v === null) return;
   try {
     const n = await nativeCall('sourceVarsSet', { url: src.url, vars: v }, 8000);
@@ -8037,10 +8174,14 @@ async function testAllSources(force) {
   view.scrollTop = st;
 }
 
-function deleteBadSources() {
+async function deleteBadSources() {
   const bad = sources.filter((s) => SRC_TEST[s.url] && SRC_TEST[s.url].ok === false);
   if (!bad.length) return toast('没有标记为不可用的书源（先点「测试全部」）');
-  if (!confirm('删除 ' + bad.length + ' 个不可用书源？')) return;
+  if (!(await inlineConfirm({
+    title: '删除 ' + bad.length + ' 个不可用书源？不可撤销。',
+    okText: '删除',
+    danger: true,
+  }))) return;
   sources = sources.filter((s) => !(SRC_TEST[s.url] && SRC_TEST[s.url].ok === false));
   srcSave();
   renderSourceManager();
@@ -10249,9 +10390,22 @@ async function showOutline() {
   }
   view.innerHTML = html;
   document.getElementById('ocBack').onclick = () => renderReader();
-  document.getElementById('ocPage').onclick = () => {
-    const n = Number(prompt('跳到第几页？（共 ' + RDR.total + ' 页）', String(RDR.page)));
-    if (n && n >= 1) { goToPageEverywhere(n); }
+  document.getElementById('ocPage').onclick = async () => {
+    const s = await inlineAsk({
+      title: '跳到第几页？（共 ' + RDR.total + ' 页）',
+      value: String(RDR.page),
+      inputmode: 'numeric',
+      okText: '跳转',
+      validate: (v) => {
+        const t = String(v).trim();
+        if (!/^\d+$/.test(t)) return '请输入 1 到 ' + RDR.total + ' 之间的页码';
+        const p = Number(t);
+        if (p < 1 || p > RDR.total) return '页码超出范围（1–' + RDR.total + '）';
+        return null;
+      },
+    });
+    if (s === null) return;
+    goToPageEverywhere(Number(s));
   };
   const ocrBtn = document.getElementById('ocOcr');
   if (ocrBtn) ocrBtn.onclick = () => ocrOutlineDraft();
@@ -10323,14 +10477,27 @@ async function ocrPageToLines(worker, n) {
 async function ocrOutlineDraft() {
   if (!RDR.pdf) return;
   const def = '1-' + Math.min(8, RDR.total);
-  const range = prompt('目录通常在前面几页。OCR 哪几页？（共 ' + RDR.total + ' 页，格式 1-8）', def);
+  // 校验失败不关窗、错误写在 #inlineDlgErr：旧代码只 toast 然后静默返回，用户以为按钮坏了
+  const range = await inlineAsk({
+    title: '目录通常在前面几页。OCR 哪几页？（共 ' + RDR.total + ' 页，格式 1-8）',
+    value: def,
+    okText: '开始识别',
+    validate: (v) => {
+      const t = String(v).trim();
+      const mm = /^(\d+)\s*[-~到]\s*(\d+)$/.exec(t) || /^(\d+)$/.exec(t);
+      if (!mm) return '格式不对，像这样：1-8';
+      const a = Math.max(1, Number(mm[1]));
+      const b = Math.min(RDR.total, Number(mm[2] || mm[1]));
+      if (b < a) return '页码范围不对';
+      if (b - a + 1 > 20) return '一次最多 20 页（OCR 很慢）';
+      return null;
+    },
+  });
   if (!range) return;
   const m = /^(\d+)\s*[-~到]\s*(\d+)$/.exec(range.trim()) || /^(\d+)$/.exec(range.trim());
-  if (!m) return toast('格式不对，像这样：1-8');
+  if (!m) return;
   const from = Math.max(1, Number(m[1]));
   const to = Math.min(RDR.total, Number(m[2] || m[1]));
-  if (to < from) return toast('页码范围不对');
-  if (to - from + 1 > 20) return toast('一次最多 20 页（OCR 很慢）');
 
   view.innerHTML = '<div class="empty"><span class="spin"></span> <span id="ocrTocTip">准备 OCR…</span></div>';
   try {
@@ -10464,9 +10631,23 @@ function showBookToc() {
   if (tb) tb.onclick = () => openChapterInBrowser(b.chapters[cur] && b.chapters[cur].url);
   const mc = document.getElementById('moreCh');
   if (mc) mc.onclick = () => fetchMoreChapters(MORE_BATCH);
-  document.getElementById('tocJump').onclick = () => {
-    const n = Number(prompt('跳到第几节？（共 ' + b.chapters.length + ' 节）', String(cur + 1)));
-    if (n && n >= 1) { RDR.pageIdx = 0; gotoChapter(n - 1, 'first'); }
+  document.getElementById('tocJump').onclick = async () => {
+    const s = await inlineAsk({
+      title: '跳到第几节？（共 ' + b.chapters.length + ' 节）',
+      value: String(cur + 1),
+      inputmode: 'numeric',
+      okText: '跳转',
+      validate: (v) => {
+        const t = String(v).trim();
+        if (!/^\d+$/.test(t)) return '请输入 1 到 ' + b.chapters.length + ' 之间的节号';
+        const n = Number(t);
+        if (n < 1 || n > b.chapters.length) return '节号超出范围（1–' + b.chapters.length + '）';
+        return null;
+      },
+    });
+    if (s === null) return;
+    RDR.pageIdx = 0;
+    gotoChapter(Number(s) - 1, 'first');
   };
   view.querySelectorAll('.tocItem').forEach((btn) => {
     btn.onclick = () => {
