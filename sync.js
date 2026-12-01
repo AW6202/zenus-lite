@@ -19,7 +19,10 @@
 // 这个文件不碰 app.js 的全局变量：状态从外面传进来，结果传出去，好测。
 
 window.ZSync = (function () {
-  const SCHEMA = 2;
+  // v3（2026-12-01）：learner（卡片/生词/进度）并入同一份设备文件。
+  // v2 及以前是「两个写者写同一个文件」：整包层写 progress/known/userCards，
+  // 记录层紧接着把它覆盖成 records/srs —— 卡片和生词每次同步都被抹掉。
+  const SCHEMA = 3;
   const CACHE_KEY = 'zenus.ghcache.v1';
   const CACHE_MAX = 60;
 
@@ -34,7 +37,90 @@ window.ZSync = (function () {
   }
 
   function emptyState(person, device) {
-    return { schema: SCHEMA, person: safeName(person), device: safeName(device), updatedAt: 0, records: {} };
+    return {
+      schema: SCHEMA, person: safeName(person), device: safeName(device), updatedAt: 0,
+      records: {}, learner: emptyLearner(),
+    };
+  }
+
+  // ── 学习者数据（2026-12-01，v3）────────────────────────────────
+  // 以前这些字段由 app.js 单独写同一个文件（整包层），随后被记录层覆盖 ——
+  // 卡片/生词/自建卡/旧进度从来没在设备之间活下来过。现在只由这里写一次。
+  // progress/log/known/userCards 见各自的合并规则；overrides = 材料库里带 __override
+  // 的「改过的卡」（pack 卡是同一份 pack.json，不用同步）；deleted = 卡片墓碑。
+  function emptyLearner() {
+    return { progress: {}, log: [], known: {}, userCards: [], overrides: [], deleted: [] };
+  }
+
+  function cleanLearner(l) {
+    l = l || {};
+    const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+    const arr = (v, ok) => (Array.isArray(v) ? v.filter(ok) : []);
+    return {
+      progress: obj(l.progress),
+      log: arr(l.log, (x) => x && x.id),
+      known: obj(l.known),
+      userCards: arr(l.userCards, (c) => c && c.id && c.front),
+      overrides: arr(l.overrides, (c) => c && c.id),
+      deleted: arr(l.deleted, (x) => !!x),
+    };
+  }
+
+  /** 两份学习者数据合并：进度取「复习多/到期晚」、流水并集、生词取新、卡片按 updatedAt 新者胜、墓碑单调。 */
+  function mergeLearner(a, b) {
+    a = cleanLearner(a);
+    b = cleanLearner(b);
+    const out = emptyLearner();
+    // 进度：与 app.js 旧 mergeState 同一口径（换算法前留下的 legacy 字段也要能合）
+    out.progress = { ...a.progress };
+    for (const [id, v] of Object.entries(b.progress)) {
+      const cur = out.progress[id];
+      if (!cur || (v.reps || 0) > (cur.reps || 0) || (v.due || 0) > (cur.due || 0)) out.progress[id] = v;
+    }
+    // 复习流水：按 id@ts 并集，只追加
+    const seen = new Set();
+    for (const e of a.log.concat(b.log)) {
+      const k = e.id + '@' + e.ts;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.log.push(e);
+    }
+    out.log.sort((x, y) => (x.ts || 0) - (y.ts || 0));
+    // 已掌握/生词：时间戳新者胜
+    // 时间戳字段两种历史写法都认：markKnown 写 at，早期数据写 ts
+    const tsOf = (v) => (v && (Number(v.ts) || Number(v.at))) || 0;
+    out.known = { ...a.known };
+    for (const [w, v] of Object.entries(b.known)) {
+      const cur = out.known[w];
+      if (!cur || tsOf(v) > tsOf(cur)) out.known[w] = v;
+    }
+    // 卡片：一张一条，updatedAt 新者胜（同一张卡在两台设备上都改过时，后改的赢）
+    const pickLater = (xs, ys) => {
+      const m = new Map();
+      for (const c of xs.concat(ys)) {
+        const cur = m.get(c.id);
+        if (!cur || (Number(c.updatedAt) || 0) > (Number(cur.updatedAt) || 0)) m.set(c.id, c);
+      }
+      return [...m.values()];
+    };
+    out.userCards = pickLater(a.userCards, b.userCards);
+    out.overrides = pickLater(a.overrides, b.overrides);
+    out.deleted = [...new Set(a.deleted.concat(b.deleted))];
+    // 墓碑单调：删过的卡不再出现在卡表/覆盖里（旧设备推上来的「活」卡不能复活它）
+    const dead = new Set(out.deleted);
+    out.userCards = out.userCards.filter((c) => !dead.has(c.id));
+    out.overrides = out.overrides.filter((c) => !dead.has(c.id));
+    return out;
+  }
+
+  /** v2 及以前的整包文件把 progress/log/known/userCards 放在顶层：读到时折叠进 learner。 */
+  function legacyLearner(st) {
+    if (!st) return null;
+    if (!(st.progress || st.log || st.known || st.userCards || st.deleted)) return null;
+    return {
+      progress: st.progress, log: st.log, known: st.known, userCards: st.userCards,
+      overrides: [], deleted: st.deleted || [],
+    };
   }
 
   // ── 一条记录 ──────────────────────────────────────
@@ -252,7 +338,7 @@ window.ZSync = (function () {
   }
 
   // ── 一轮同步 ──────────────────────────────────────
-  // deps: { driver, person, device, records, srs, deletedCards, now }
+  // deps: { driver, person, device, records, srs, deletedCards, learner, now }
   //   driver: SyncDriver（githubDriver()；oneDriveDriver() 会抛错，调用方不许吞掉回落）
   //   person: 使用者 id（不再是显示名；safeName 只用来防住空值）
   //   srs / deletedCards: P1（2026-11-30）复习状态入同步 —— 一张卡一条
@@ -274,6 +360,8 @@ window.ZSync = (function () {
       mine.srs[id] = e;
     }
     mine.deletedCards = [...tomb];
+    // v3：学习者数据（卡片/生词/进度）与记录同一份文件，只此一处写。
+    mine.learner = mergeLearner(emptyLearner(), deps.learner || {});
     const path = pathOf(person, device);
 
     const dir = dirOf(person);
@@ -310,6 +398,8 @@ window.ZSync = (function () {
       for (const id of remoteTomb) delete mergedSrs[id];
       state.srs = mergedSrs;
       state.deletedCards = [...new Set([...(state.deletedCards || []), ...remoteTomb])];
+      // 学习者数据：v3 文件直接合；v2 及以前的整包文件把字段折叠进来（否则首次升级就把老设备的生词丢掉）
+      state.learner = mergeLearner(state.learner, remote.learner || legacyLearner(remote));
     }
 
     // 推自己：先取 sha（ETag 命中时用缓存里的 sha）
@@ -321,6 +411,7 @@ window.ZSync = (function () {
 
   return {
     SCHEMA, pathOf, dirOf, safeName, emptyState,
+    emptyLearner, cleanLearner, mergeLearner,
     recordOf, mergeRecord, mergeStates, unionHistory,
     githubDriver, oneDriveDriver, ghTransport: githubDriver,   // ghTransport 是旧名，留一版兼容
     b64encode, b64decode, syncNow,

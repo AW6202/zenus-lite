@@ -2956,6 +2956,8 @@ class CDP {
 
     const cq2 = await probe('云端书库 · 待上传可见', `
       await matPut({ id: 'smoke-cloud2.pdf|20', name: 'smoke-cloud2.pdf', kind: 'pdf', bytes: 20, blob: new Uint8Array(20) });
+      // 入队挂在 matPut 的 oncomplete 上且不 await：等它真的进队列，再读界面
+      for (let i = 0; i < 40 && (await cloudQueueStats()).queued === 0; i++) await new Promise((r) => setTimeout(r, 50));
       clearTimeout(cloudTimer); cloudTimer = null;
       state.tab = 'settings'; renderSettings();
       await refreshCloudQueueHint();
@@ -2984,15 +2986,15 @@ class CDP {
       return {
         rows, head: head ? head[1] : '',
         gotId: got && got.id, bytes,
-        keyMatches: !!got && got.id === ('我的书.pdf|' + bytes),   // = docKey(name,size)
+        keyMatches: !!got && got.id === '我的书.pdf|999',   // = 记录里的 key（真实材料 = docKey(name,size)）
         cloudOnlyAfter: cloudOnlyList().length,
         cloudPath: got && got.cloud && got.cloud.path,
         person: currentPersonId(),
       };
     `);
     check('云端书库 ③ 云端有本地无 → 出现在材料页底部那张表，点「下载」入库',
-      Array.isArray(cq3.rows) && cq3.rows.length === 1 && cq3.head === '1' && cq3.gotId === '我的书.pdf|' + cq3.bytes, cq3);
-    check('云端书库 ③b 下载后还原原文件名 → 材料 id 就是 docKey(名字|大小)，阅读位置接得上',
+      Array.isArray(cq3.rows) && cq3.rows.length === 1 && cq3.head === '1' && cq3.gotId === '我的书.pdf|999', cq3);
+    check('云端书库 ③b 下载后还原原文件名 → 材料 id 用记录里的 key（位置键接得上）',
       cq3.keyMatches === true && cq3.bytes > 0
         && cq3.cloudPath === '/apps/Aegis/zenus/' + cq3.person + '/books/mdeadbeefdeadbeef.pdf'
         && cq3.cloudOnlyAfter === 0, cq3);

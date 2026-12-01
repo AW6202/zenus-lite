@@ -133,7 +133,7 @@ const FIXTURE = `
     await cdp.page(base + '/__synctest.html');
 
     const ready = await cdp.eval('return { has: typeof ZSync === "object", schema: ZSync && ZSync.SCHEMA };');
-    check('ZSync 已加载', ready.has && ready.schema === 2, ready);
+    check('ZSync 已加载', ready.has && ready.schema === 3, ready);
 
     // ── 1. 路径：一人一仓 / 老布局兜底 ──
     const paths = await cdp.eval('return { withPerson: ZSync.pathOf("alice", "dev-a1"), noPerson: ZSync.pathOf("", "dev-a1"), dirty: ZSync.pathOf("a/b c", "d 1") };');
@@ -398,6 +398,90 @@ const FIXTURE = `
     check('cloud 清单按 uploadedAt 比：旧的清单推上来不顶掉已上传的那份',
       cloudRec.keptMd5 === 'abc123' && cloudRec.keptSize === 4096, cloudRec);
 
+
+
+    // ── 13.（2026-12-01 v3）卡片/生词/进度随同一份设备文件走 ──
+    // 旧实现是两个写者写同一个文件：整包层写 progress/known/userCards，记录层紧接着覆盖 —— 必挂。
+    const learner1 = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const card = (id, front, updatedAt) => ({ id, front, updatedAt, source: { kind: 'word' } });
+      const ov = (id, front, updatedAt) => ({ id, __override: true, front, updatedAt });
+      const la = {
+        progress: { c1: { reps: 2, due: 500 } },
+        log: [{ id: 'c1', r: 'good', ts: 100 }],
+        known: { alpha: { ts: 100, why: 'manual' }, beta: { at: 200, why: 'manual' } },
+        userCards: [card('c1', 'run out of', 100)],
+        overrides: [ov('pack-1', '改过的 pack 卡', 100)],
+        deleted: [],
+      };
+      await ZSync.syncNow({ driver: t, person: 'p-x', device: 'dev-a', records: {}, learner: la, now: 100 });
+      const rb = await ZSync.syncNow({ driver: t, person: 'p-x', device: 'dev-b', records: {}, learner: {}, now: 200 });
+      const L = rb.state.learner || {};
+      const body = JSON.parse(ZSync.b64decode(cloud.get('p-x/dev-b.json').content));
+      return {
+        cards: (L.userCards || []).map((c) => c.id),
+        ov: (L.overrides || []).map((c) => c.id),
+        known: Object.keys(L.known || {}).sort().join(','),
+        prog: L.progress && L.progress.c1 && L.progress.c1.reps,
+        log: (L.log || []).length,
+        hasRecords: !!body.records, hasLearner: !!body.learner,
+        topLevelProgress: Object.prototype.hasOwnProperty.call(body, 'progress'),
+        schema: body.schema,
+      };
+    `);
+    check('卡片/生词/进度到另一台设备：卡片 1 张、覆盖 1 条、生词 2 个、进度 reps=2',
+      learner1.cards.join(',') === 'c1' && learner1.ov.join(',') === 'pack-1'
+      && learner1.known === 'alpha,beta' && learner1.prog === 2 && learner1.log === 1, learner1);
+    check('单一写者：同一个文件里同时有 records 和 learner，没有顶层 progress（schema 3）',
+      learner1.hasRecords && learner1.hasLearner && learner1.topLevelProgress === false
+      && learner1.schema === 3, learner1);
+
+    // ── 14. 合并规则：卡片新者胜、生词再新者胜、墓碑单调 ──
+    const learner2 = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const la = { known: { alpha: { ts: 100 } }, userCards: [{ id: 'c1', front: '旧 front', updatedAt: 100 }], deleted: [] };
+      await ZSync.syncNow({ driver: t, person: 'p-y', device: 'dev-a', records: {}, learner: la, now: 100 });
+      const lb = { known: { alpha: { ts: 50 } }, userCards: [
+          { id: 'c1', front: '新 front', updatedAt: 300 },
+          { id: 'c2', front: '要删的卡', updatedAt: 300 },
+        ], deleted: ['c2'] };
+      const rb = await ZSync.syncNow({ driver: t, person: 'p-y', device: 'dev-b', records: {}, learner: lb, now: 300 });
+      // A 再拉：不该把 c1 的旧 front 顶回来，也不该让 c2 复活
+      const ra2 = await ZSync.syncNow({ driver: t, person: 'p-y', device: 'dev-a', records: {}, learner: la, now: 400 });
+      const L2 = ra2.state.learner || {};
+      const c1 = (L2.userCards || []).find((c) => c.id === 'c1') || {};
+      return {
+        front: c1.front,
+        noC2: !(L2.userCards || []).some((c) => c.id === 'c2'),
+        knownTs: L2.known && L2.known.alpha && L2.known.alpha.ts,
+        deleted: (L2.deleted || []).join(','),
+      };
+    `);
+    check('卡片按 updatedAt 新者胜（旧 front 不顶掉新的），删掉的卡不复活',
+      learner2.front === '新 front' && learner2.noC2 === true && learner2.deleted === 'c2', learner2);
+    check('生词按时间戳新者胜（先推的 ts=100 不被后来的 ts=50 覆盖）',
+      learner2.knownTs === 100, learner2);
+
+    // ── 15. 升级兼容：v2 文件的顶层 progress/known/userCards 要折叠进 learner ──
+    // 不折叠 = 升级后第一次同步把老设备的生词/卡片全丢掉。
+    const legacy = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      cloud.set('p-z/dev-old.json', { content: ZSync.b64encode(JSON.stringify({
+        schema: 2, person: 'p-z', device: 'dev-old', updatedAt: 10, records: {},
+        progress: { legacy: { reps: 1, due: 1 } },
+        known: { oldword: { ts: 5 } },
+        userCards: [{ id: 'oldc', front: '老卡', updatedAt: 5 }],
+      })), sha: 's-old' });
+      const r = await ZSync.syncNow({ driver: t, person: 'p-z', device: 'dev-new', records: {}, learner: {}, now: 20 });
+      const L = r.state.learner || {};
+      return {
+        known: Object.keys(L.known || {}).join(','),
+        prog: !!(L.progress && L.progress.legacy),
+        card: (L.userCards || []).map((c) => c.id).join(','),
+      };
+    `);
+    check('v2 老文件的顶层 progress/known/userCards 折进 learner（升级不丢数据）',
+      legacy.known === 'oldword' && legacy.prog === true && legacy.card === 'oldc', legacy);
 
     console.log('');
   } catch (err) {

@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-11-30.4';
+const BUILD = '2026-12-01.1';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -897,6 +897,8 @@ async function switchPerson(id) {
   state.learner.ready = false;
   // 3) 改 currentPerson（设备级 settings）；切完冷启动直接进这个人
   __personId = id;
+  personEpoch++;                                   // 飞行中的云上传/下载全部作废
+  if (cloudTimer) { clearTimeout(cloudTimer); cloudTimer = null; }
   settings.currentPerson = id;
   try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
   // 4) 内存变量换成新人那套（LS Proxy 按新 id 取键）
@@ -944,6 +946,7 @@ async function softDeleteCard(id) {
   await idbPut('cards', { ...prev, deletedAt: Date.now(), updatedAt: Date.now() });
   state.learner.deleted.add(id);
   delete state.learner.overrides[id];
+  scheduleSync();                       // 墓碑要传出去，否则别的设备会把卡推回来
   if (state.tab === 'browse' || state.tab === 'review') render();
   return true;
 }
@@ -1244,7 +1247,13 @@ async function matPut(rec) {
     tx.oncomplete = () => {
       resolve(true);
       // P0-1：**落库成功**才入云上传队列（有字节材料）。不 await —— 入队失败不该拖累阅读路径。
-      cloudEnqueue(out).catch(() => { /* 桥不在/库忙都不影响读书 */ });
+      cloudEnqueue(out).catch((e) => {
+        // 不拖累阅读，但也不能无声：写进设置页的「待上传」一行（任务单 §5）
+        try {
+          settings.cloudQueueError = '入队失败：' + errText(e);
+          saveJSON(LS.settings, settings);
+        } catch { /* ignore */ }
+      });
     };
     tx.onerror = () => reject(tx.error);
   });
@@ -1283,6 +1292,9 @@ function errText(e) { return String((e && e.message) || e); }
 
 /** 「有字节材料」= 真存了文件的那种；纯 chapters 的网页长文不算（§3 P3：不上传）。 */
 function matHasBytes(r) {
+  // 漫画（kind=comic）本期不自动传：云端存的是整包 zip，下载侧不还原 images，
+  // 拉回来是打不开的材料、位置键也对不上（2026-12-01 审）。等漫画往返单独做。
+  if (r && r.kind === 'comic') return false;
   return !!(r && !r.tooBig && (r.blob || (r.images && r.images.length)));
 }
 
@@ -1364,16 +1376,26 @@ async function cloudEnqueue(rec) {
   if (!matHasBytes(rec)) return false;
   const size = matBytes(rec);
   if (rec.cloud && rec.cloud.path && Number(rec.cloud.size) === size) return false;
+  // 已排队就只更新名字/大小：tries/nextAt/failed 必须保住 —— 否则点开书读一下
+  // （matTouch→matPut→这里）就把 5 次上限和退避清零，「失败 M」永远留不住。
+  let prev = null;
+  try { prev = (await cloudqAll()).find((x) => x && x.id === rec.id) || null; } catch { prev = null; }
   await cloudqPut({
     id: rec.id, name: rec.name || '', size,
-    queuedAt: Date.now(), tries: 0, nextAt: 0, lastError: '', failed: false,
+    queuedAt: (prev && prev.queuedAt) || Date.now(),
+    tries: (prev && Number(prev.tries)) || 0,
+    nextAt: (prev && Number(prev.nextAt)) || 0,
+    lastError: (prev && prev.lastError) || '',
+    failed: !!(prev && prev.failed),
   });
+  try { if (settings.cloudQueueError) { settings.cloudQueueError = ''; saveJSON(LS.settings, settings); } } catch { /* ignore */ }
   cloudSchedule();
   return true;
 }
 
 let cloudTimer = null;
 let cloudBusy = false;
+let personEpoch = 0;          // 每次切换使用者 +1；飞行中的异步任务据此作废（2026-12-01 审）
 
 /** 防抖排期：入队后 60 秒跑一次；有失败项时按最近的 nextAt 再叫醒自己。 */
 function cloudSchedule(delay) {
@@ -1653,6 +1675,7 @@ function markKnown(w, why) {
   if (!k) return;
   known[k] = { at: Date.now(), why: why || 'manual' };
   saveJSON(LS.known, known);
+  scheduleSync();                       // 生词也要跨设备（2026-12-01）
 }
 
 // 手动结论（用户自己点的）不许被复习结果覆盖
@@ -1662,7 +1685,7 @@ function knownIsManual(w) {
 }
 function unmarkKnown(w) {
   const k = normWord(w);
-  if (known[k]) { delete known[k]; saveJSON(LS.known, known); }
+  if (known[k]) { delete known[k]; saveJSON(LS.known, known); scheduleSync(); }
   // 原生 learner 表里的 known:<word> 也要一起清，否则生词雷达永远不再推这个词。
   // 浏览器里 nativePort() 为空 → coreCall 直接 no-op（见 coreCall）。
   if (k) coreCall('learner.unmarkKnown', { word: w }, 3000).catch(() => {});
@@ -3178,7 +3201,7 @@ async function cloudStageBlob(blobLike, name) {
   } else if (blobLike && typeof blobLike.arrayBuffer === 'function') buf = await blobLike.arrayBuffer();
   else throw new Error('这份材料没有可上传的字节');
   const bytes = new Uint8Array(buf);
-  const begin = await coreCall('cloud.stage.begin', { name }, 15000);
+  const begin = await nativeCall('cloud.stage.begin', { name }, 15000);
   const id = begin && begin.id;
   if (!id) throw new Error('暂存失败：没拿到会话 id');
   const CH = 50000;                       // 与 blob 下载钩子同粒度
@@ -3186,9 +3209,9 @@ async function cloudStageBlob(blobLike, name) {
     const part = bytes.subarray(i, Math.min(i + CH, bytes.length));
     let bin = '';
     for (let j = 0; j < part.length; j++) bin += String.fromCharCode(part[j]);
-    await coreCall('cloud.stage.chunk', { id, data: btoa(bin) }, 30000);
+    await nativeCall('cloud.stage.chunk', { id, data: btoa(bin) }, 30000);
   }
-  const end = await coreCall('cloud.stage.end', { id }, 15000);
+  const end = await nativeCall('cloud.stage.end', { id }, 15000);
   if (!end || !end.file) throw new Error('暂存收尾失败');
   return end.file;
 }
@@ -3205,6 +3228,7 @@ async function cloudSyncOnce(opts) {
   if (!nativePort()) return { ok: false, why: 'noapp', ...(await cloudQueueStats()) };
   if (cloudBusy) return { ok: false, why: 'busy', ...(await cloudQueueStats()) };
   cloudBusy = true;
+  const me = currentPersonId(), ep = personEpoch;
   let sent = 0, skipped = 0, failed = 0, lastError = '';
   try {
     // 队列空就别白连一次网（回前台会频繁触发；没有待传的就不该打扰网盘）
@@ -3236,6 +3260,9 @@ async function cloudSyncOnce(opts) {
     const mats = await matAll().catch(() => []);
     const byId = new Map(mats.map((m) => [m.id, m]));
     for (const it of due) {
+      // 上传中最长要等 900s；这期间切了使用者，后面的 matPut/cloudqDel 会写到新人的库
+      // （库名按 currentPersonId() 现取）→ 旧人的书串进新人的书架。整轮中止。
+      if (currentPersonId() !== me || personEpoch !== ep) { lastError = '已切换使用者，本轮中止'; break; }
       const m = byId.get(it.id);
       if (!m) { await cloudqDel(it.id); skipped++; continue; }                 // 材料删了：队列别留着
       if (!matHasBytes(m)) { await cloudqDel(it.id); skipped++; continue; }    // 只剩元数据（tooBig）：不传
@@ -3246,6 +3273,7 @@ async function cloudSyncOnce(opts) {
       say(`上传 ${sent + failed + 1}/${due.length}：${m.name || ''}`);
       if (remoteSet.has(fname)) {
         // 云端已经有这份（可能另一台设备传的）：只把清单补进本地记录，不重传
+        if (!(await matGet(m.id).catch(() => null))) { await cloudqDel(it.id); skipped++; continue; }
         await matPut({
           ...m,
           cloud: {
@@ -3262,6 +3290,11 @@ async function cloudSyncOnce(opts) {
         const blob = m.blob || (m.images && m.images[0]);
         const file = await cloudStageBlob(blob, m.name || 'material');
         const up = await nativeCall('cloud.upload', { file, remote: remotePath }, 900000);
+        if (up && Number(up.size) > 0 && size > 0 && Number(up.size) !== Number(size)) {
+          throw new Error('上传长度不符：本地 ' + size + ' / 云端 ' + up.size);
+        }
+        // 上传期间材料被删掉：只清队列，别把书原地复活
+        if (!(await matGet(m.id).catch(() => null))) { await cloudqDel(it.id); skipped++; continue; }
         await matPut({
           ...m,
           cloud: {
@@ -3320,6 +3353,7 @@ function cloudStatText(stat, stats) {
   const parts = ['待上传 ' + (st.queued || 0)];
   if (st.failed) parts.push('失败 ' + st.failed);
   if (s.at) parts.push('上次同步 ' + fmtWhen(s.at) + (s.sent ? '（传了 ' + s.sent + '）' : ''));
+  if (settings.cloudQueueError) parts.push(settings.cloudQueueError);
   if (s.lastError) parts.push('上次错误：' + s.lastError);
   return parts.join(' · ');
 }
@@ -3391,7 +3425,7 @@ function cloudLibHtml() {
     : '电脑端不能直接下载：点「网盘」去百度网盘下，下完导入即可接上阅读位置。'
       + '（电脑上手动导入的书不会自动上传 —— 浏览器里没有桥。）';
   return `<h2>云端书库（${list.length}）</h2>`
-    + `<div class="hint">${tip}</div><div class="list">${rows}</div>`;
+    + `<div class="hint">${tip}</div><div class="hint" id="cloudMsg"></div><div class="list">${rows}</div>`;
 }
 
 /**
@@ -3406,6 +3440,7 @@ async function cloudDownload(docId, btn) {
   const msg = $('#cloudMsg');
   const say = (t) => { if (msg) msg.textContent = t; };
   if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+  const me = currentPersonId(), ep = personEpoch;
   let phase = '从网盘下载';
   try {
     say('① 正在从网盘下载：' + entry.name);
@@ -3417,10 +3452,11 @@ async function cloudDownload(docId, btn) {
     if (!res.ok) throw new Error('取回本地文件 HTTP ' + res.status);
     const blob = await res.blob();
     if (!blob.size) throw new Error('取回来的文件是空的');
+    if (currentPersonId() !== me || personEpoch !== ep) throw new Error('已切换使用者，取消了入库');
     const name = entry.origName || got.name || entry.name;
     const size = blob.size;
     await matPut({
-      id: name + '|' + size,           // = docKey(name, size)：阅读位置天然接上
+      id: entry.key || (name + '|' + size),   // 记录里的原始 key（普通材料 = docKey(name,size)）
       name, kind: cloudKindOf(name), bytes: size, blob: new Uint8Array(await blob.arrayBuffer()),
       shelf: true,
       cloud: {
@@ -3510,7 +3546,7 @@ function renderSettings() {
     <h2>跨设备同步</h2>
     <div class="hint">私有仓库 ${esc(settings.syncRepo)}；本机设备号 ${esc(deviceId())}。
     每台设备只写自己的文件，打开时合并，写操作不会互相覆盖。<br>
-    书和阅读位置按<b>一本书一条记录</b>合并（带删除墓碑），复习进度按设备文件合并。
+    书和阅读位置按<b>一本书一条记录</b>合并（带删除墓碑）；卡片、生词、复习进度跟着同一份设备文件走，电脑和手机都能改。<br>
     同步目录按使用者分开：云端 <b>${esc(personSafeName(currentPersonId()))}/</b> 下才是这台设备的数据。<br>
     同步通道：GitHub（OneDrive 预留，未实现）。</div>
     <label class="f">GitHub Token（只给这个仓库 contents 读写）</label>
@@ -3525,8 +3561,8 @@ function renderSettings() {
     </div>
 
     <h2>网盘备份（大文件）</h2>
-    <div class="hint">加入书架的书/PDF/漫画只要有文件，就会自动排队传到网盘（<b>差集</b>：云端有的不重传），
-    换台设备在「材料」页底部能看到并下载回来。网页长文只存章节，不传。</div>
+    <div class="hint">有原文件的书（PDF / 图片 / AZW3）会自动排队传到网盘（<b>差集</b>：云端有的不重传），
+    换台设备在「书架」页底部能看到并下载回来。EPUB、DOCX、漫画和网页长文只存章节或格式特殊，本期不自动传（阅读进度照常同步）。</div>
     <div class="hint" id="cloudStatus">正在检查…</div>
     <label class="f">百度网盘 AppKey</label>
     <input class="t" id="s-bapp" value="${esc(settings.baiduAppKey || '')}" placeholder="开放平台的应用 AppKey">
@@ -3615,7 +3651,8 @@ function renderSettings() {
     const ageTxt = !last ? '' : (ageD <= 0 ? '（今天）' : '（' + ageD + ' 天前）');
     el.style.color = stale ? '#b00020' : '';
     el.textContent = '上次同步：' + when + ageTxt
-      + (stale ? ' —— 数据只在这台手机，换机或清缓存会丢' : '')
+      + '；本机卡 ' + userCards.length + ' 张 · 生词 ' + Object.keys(known).length + ' 个'
+      + (stale ? ' —— 数据只在这台设备，换机或清缓存会丢' : '')
       + (settings.syncError ? '；上次失败：' + settings.syncError : '');
   })();
   showBundleInfo();
@@ -4297,9 +4334,13 @@ async function ghPut(path, obj, sha) {
 }
 
 async function localState() {
+  // 学习者数据的本机快照（v3 起与记录同文件）。log 从 IDB 折回全量，不截断。
   return {
-    device: deviceId(), updatedAt: Date.now(), progress, log: await idbLegacyLog(),
-    known, userCards,
+    progress,
+    log: await idbLegacyLog(),
+    known,
+    userCards,
+    overrides: state.learner && state.learner.ready ? Object.values(state.learner.overrides || {}) : [],
     deleted: state.learner && state.learner.ready ? [...state.learner.deleted] : [],
   };
 }
@@ -4322,7 +4363,9 @@ async function mergeState(remote) {
   // P1b：不再截断；全量流水同步落到 IDB，导出时才不会漏
   // 已掌握：并集，取更新的时间戳
   for (const [k, v] of Object.entries(remote.known || {})) {
-    if (!known[k] || (v.ts || 0) > (known[k].ts || 0)) { known[k] = v; changed++; }
+    const vt = Number(v && (v.ts || v.at)) || 0;          // markKnown 写 at、旧数据写 ts，两种都要认
+    const kt = Number(known[k] && (known[k].ts || known[k].at)) || 0;
+    if (!known[k] || vt > kt) { known[k] = v; changed++; }
   }
   // 自己存的卡：交给 upsertCard 统一去重 + 字段合并（同词不同 id 会把进度并过来）
   for (const c of remote.userCards || []) {
@@ -4356,6 +4399,29 @@ async function mergeState(remote) {
   return changed;
 }
 
+/**
+ * 远端「改过的卡」（材料库里带 __override 的行）落回本机。
+ * 只写 IDB + 内存 overrides；卡片本身的去重合并仍走 upsertCard（userCards 那条路）。
+ * 墓碑单调：本机已删的卡不让远端旧数据复活。
+ */
+async function applyRemoteOverrides(list) {
+  if (!state.learner || !state.learner.ready || !Array.isArray(list) || !list.length) return 0;
+  let n = 0;
+  for (const row of list) {
+    if (!row || !row.id) continue;
+    if (state.learner.deleted.has(row.id)) continue;
+    const cur = state.learner.overrides[row.id];
+    if (cur && (Number(cur.updatedAt) || 0) >= (Number(row.updatedAt) || 0)) continue;
+    const prev = await idbGet('cards', row.id);
+    if (prev && prev.deletedAt) continue;
+    const next = { ...(prev || {}), ...row, id: row.id, __override: true };
+    await idbPut('cards', next);
+    state.learner.overrides[row.id] = next;
+    n++;
+  }
+  return n;
+}
+
 // APK 里那份「断网兜底副本」的版本：老包没有 learn.bundle 命令时静默不显示。
 // 它落后于线上会让断网用户悄悄用旧版 —— 设置页必须写出来（2026-11-16 实测落后 12 天）。
 async function showBundleInfo() {
@@ -4379,6 +4445,7 @@ async function syncNow(opts) {
     if (!quiet) toast('先在设置里填 GitHub token');
     return null;
   }
+  syncApplying = true;
   try {
     if (!quiet) toast('同步中…');
     // P1（2026-11-30）：整包层目录 = <人id>/，与记录层（sync.js pathOf）同一目录。
@@ -4425,11 +4492,10 @@ async function syncNow(opts) {
       pulled += await mergeState(JSON.parse(b64decode(one.content)));
       files++;
     }
-    // 2) 推自己的文件
-    const own = await ghGet(dir + '/' + deviceId() + '.json');
-    await ghPut(dir + '/' + deviceId() + '.json', await localState(), own && own.sha);
-    // 3) 记录级同步（A 批）：书 + 阅读位置 + 删除墓碑，一本书一条。
-    //    整包那份只管复习进度；书和位置走这里，两台设备交替用才不互相盖掉。
+    // 2) 推自己的文件 —— 只由记录层写一次（2026-12-01 v3）。
+    //    这里以前还先 ghPut 一份整包 {progress,log,known,userCards}，紧接着被记录层
+    //    覆盖成 {records,srs}，卡片/生词在设备间从来没活下来过。现在 learner 并进同一份。
+    // 3) 记录级同步（A 批）：书 + 阅读位置 + 删除墓碑 + 学习者数据，一台设备一个文件。
     let rec = null;
     if (window.ZSync && window.ZConv) {
       try { rec = await syncRecords(); } catch (err) { rec = { error: err.message }; }
@@ -4448,6 +4514,8 @@ async function syncNow(opts) {
     try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
     if (!quiet) toast('同步失败：' + err.message);
     return null;
+  } finally {
+    syncApplying = false;
   }
 }
 
@@ -4511,6 +4579,9 @@ async function syncRecords() {
       }
     } catch { /* srs 读不到就只同步书 */ }
   }
+  // v3（2026-12-01）：卡片/生词/进度与记录同一份文件。overrides 只带「改过的卡」，
+  // pack 卡来自同一份 pack.json，不用逐张同步；墓碑一起带走。
+  const learner = await localState();
   const r = await ZSync.syncNow({
     driver: syncDriverFor(),
     person: currentPersonId(),
@@ -4518,7 +4589,14 @@ async function syncRecords() {
     records,
     srs: srsMap,
     deletedCards: deletedIds,
+    learner,
   });
+  // 远端学习者数据落回本机：进度/流水/生词/自建卡/墓碑走既有 mergeState
+  // （upsertCard 去重 + absorbProgress 不重复实现），改过的 pack 卡单独落 IDB。
+  if (r.state && r.state.learner) {
+    await mergeState(r.state.learner);
+    await applyRemoteOverrides(r.state.learner.overrides);
+  }
   let moved = 0;
   for (const [docId, rec] of Object.entries(r.state.records || {})) {
     if (rec.deleted) {
@@ -4584,8 +4662,9 @@ async function syncRecords() {
 }
 
 let syncTimer = null;
+let syncApplying = false;      // 正在把远端数据落回本机：此时不许再排一次同步（否则会推拉互踢）
 function scheduleSync() {
-  if (!settings.syncToken) return;
+  if (!settings.syncToken || syncApplying) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => syncNow({ quiet: true }), 60000);
 }
@@ -9675,10 +9754,14 @@ function idbProbeDb(name, version, timeoutMs) {
     const finish = (txt) => { if (!done) { done = true; clearTimeout(t); resolve(txt); } };
     const t = setTimeout(() => finish('超时（' + timeoutMs + 'ms 没回调）'), timeoutMs);
     try {
-      const r = indexedDB.open(name, version);
+      // 不带版本号：open(name) 只读当前版本，绝不触发升级。
+      // 以前改成 3 去探「已在 3 的库」，但拿 3 开 v2 老库会走 onupgradeneeded（空实现）
+      // → 版本升到 3 却没建 cloudq，之后队列永久坏（2026-12-01 审）。
+      const r = version ? indexedDB.open(name, version) : indexedDB.open(name);
       r.onsuccess = () => {
+        const v = r.result.version;
         try { r.result.close(); } catch (e) { /* 忽略 */ }
-        finish('ok');
+        finish('ok（v' + v + '）');
       };
       r.onerror = () => finish('失败（' + (r.error && r.error.message) + '）');
       r.onblocked = () => finish('blocked（别处还占着这个库）');
@@ -9712,8 +9795,8 @@ async function collectDiag() {
   } catch (e) { L.push('存储：查不到（' + e.message + '）'); }
   // 版本号必须跟 idbOpen() 一致：拿 1 去 open 一个已经在 3 的库会 VersionError，
   // 诊断面板会一直报「材料库打不开」——那是假警报（2026-11-30 顺手修，之前一直是 1 vs 2）。
-  L.push('IndexedDB 材料库：' + await idbProbeDb(matDbName(), 3, 8000));
-  L.push('IndexedDB 书源库：' + await idbProbeDb(SRC_DB, 1, 8000));
+  L.push('IndexedDB 材料库：' + await idbProbeDb(matDbName(), null, 8000));
+  L.push('IndexedDB 书源库：' + await idbProbeDb(SRC_DB, null, 8000));
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     L.push('Service Worker：' + (reg ? (reg.active ? '已激活' : '未激活') : '无'));
@@ -10820,6 +10903,15 @@ document.addEventListener('visibilitychange', () => {
   cloudSchedule(1500);        // 别和首屏抢 IO，1.5 秒后再跑
 });
 
+// 跨设备同步 · 回前台拉一次（2026-12-01）：电脑上常是「开着一个标签页放一天」，
+// 只靠启动时同步会一直看旧数据。5 分钟内同步过就不重复打 GitHub。
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!settings.syncToken) return;
+  if (Date.now() - (Number(settings.syncLast) || 0) < 5 * 60000) return;
+  syncNow({ quiet: true });
+});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.tab === 'reader' && !RDR.book && !RDR.pdf) {
     setTimeout(checkClipboardHint, 400);
@@ -11045,6 +11137,7 @@ function upsertCard(input) {
       persistCardOverride(existing).catch(() => {});
     }
     coreCall('cards.upsert', { cards: [toCoreCard(existing)] });
+    scheduleSync();
     return { added: false, reason: 'merged', card: existing };
   }
 
@@ -11065,6 +11158,7 @@ function upsertCard(input) {
   if (state.learner && state.learner.ready) persistCardOverride(card).catch(() => {});
   // 镜像到原生学习内核（App 里才有；浏览器里是 no-op）
   coreCall('cards.upsert', { cards: [toCoreCard(card)] });
+  scheduleSync();
   return { added: true, card };
 }
 
