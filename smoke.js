@@ -24,6 +24,35 @@ function check(name, ok, detail) {
   results.push({ name, ok: !!ok, detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '   ← ' + JSON.stringify(detail)}`);
 }
+/**
+ * 外网用例专用（2026-12-01 尾巴 §3 #1）：网络不可达（DNS/TLS/超时/连接被拒）算 SKIP，
+ * 断言错（拿到了数据但不对）仍是 FAIL。判据由页面侧探测给：netFail=true 只在
+ * fetch 真的抛网络异常时出现；断言自己算错不会置它。SKIP 不进 results 账本，
+ * 所以不会把本来该红的外网回归悄悄吞绿——它单独打一行，谁都能看见。
+ */
+function netCheckKind(ok, netFail) {
+  if (ok) return 'pass';
+  return netFail ? 'skip' : 'fail';   // 只有「失败 + 网络不可达」才 SKIP；断言错仍 FAIL
+}
+function checkNet(name, ok, detail, netFail) {
+  if (netCheckKind(ok, netFail) === 'skip') {
+    results.push({ name, ok: true, skipped: true, detail });
+    console.log(`SKIP  ${name}   ← 外网不可达：${JSON.stringify(detail)}`);
+    return;
+  }
+  check(name, ok, detail);
+}
+/** 浏览器 fetch 的错误是否属于「网络不可达」（不是业务断言错）。 */
+const NET_UNREACHABLE_RE = /Failed to fetch|NetworkError|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION|ERR_TIMED_OUT|ERR_TUNNEL|ERR_SSL|ERR_CERT|Load failed|AbortError|timeout|Timeout/i;
+
+// 自检判据本身（§3 #1）：外网通不通都要能证明「SKIP 不吞断言错」。
+check('外网 SKIP 判据自检：仅网络不可达的失败算 SKIP，断言错仍 FAIL',
+  netCheckKind(true, true) === 'pass' && netCheckKind(false, false) === 'fail'
+    && netCheckKind(false, true) === 'skip'
+    && NET_UNREACHABLE_RE.test('Failed to fetch')
+    && NET_UNREACHABLE_RE.test('net::ERR_NAME_NOT_RESOLVED')
+    && NET_UNREACHABLE_RE.test('AbortError: The user aborted a request')
+    && !NET_UNREACHABLE_RE.test('via 不是直连、正文只有 200 字'));
 
 // ── 静态 Gate：JS 对话框 ─────────────────────────────
 // 为什么要有：Aegis 的 WebChromeClient 没 override onJsPrompt/onJsConfirm，
@@ -745,15 +774,25 @@ class CDP {
     }
 
     // L. 抓正文：开了 CORS 的站能拿到全文，没开的老实降级（不打网络就过了）
+    // §3 #1：外网不可达要 SKIP 不能 FAIL —— 单独发一次裸 fetch 拿错误类型，
+    // 断言结果（via/chars）照旧算；两者分开，网络挂了不会被误判成功能回归。
     const ft = await probe('抓正文', `
       fetchFullText = window.__origFetchFullText || fetchFullText;   // 前面用例可能打过桩
       const t0 = performance.now();
+      let netErr = '';
+      try {
+        const ac = new AbortController();
+        const tid = setTimeout(() => ac.abort(), 8000);
+        await fetch('https://raw.githubusercontent.com/mozilla/pdf.js/master/README.md', { mode: 'cors', signal: ac.signal })
+          .finally(() => clearTimeout(tid));
+      } catch (e) { netErr = String((e && e.message) || e); }
       const got = await fetchFullText('https://raw.githubusercontent.com/mozilla/pdf.js/master/README.md');
-      return { via: got && got.via, chars: got ? got.text.length : 0,
+      return { via: got && got.via, chars: got ? got.text.length : 0, netErr,
                ms: Math.round(performance.now() - t0) };
     `);
-    check('抓正文：CORS 开放的站能拿到全文（直连通道）',
-      ft.via === '直连' && ft.chars > 1000, ft);
+    const ftNetDown = NET_UNREACHABLE_RE.test(ft.netErr || '');
+    checkNet('抓正文：CORS 开放的站能拿到全文（直连通道）',
+      ft.via === '直连' && ft.chars > 1000, ft, ftNetDown);
 
     const lab = await probe('正文/摘要标注', `
       importAsText([
@@ -3011,6 +3050,168 @@ class CDP {
       return { left: (await matAll()).filter((m) => /^smoke-cloud/.test(String(m.id))).length };
     `);
 
+    // ── §2 差集幂等：cloud.list 回对象数组，同名不同大小重传 / 同名同大小+md5 跳过 ──
+    // 独占一段（自建假桥 + 自己收尾），不复用上面那座的桥状态。旧码必挂：
+    // 旧版只按文件名 Set 判同名 → 两种情形都跳过，uploads/deletes 计数对不上。
+    const cqIdem = await probe('云端书库 · 差集幂等 md5', `
+      const cbs = [];
+      let uploads = 0, deletes = 0;
+      let remoteList = [];
+      const respond = (m) => {
+        const a = m.args || {};
+        switch (m.cmd) {
+          case 'cloud.status': return { configured: true, rootDir: '/apps/Aegis/zenus' };
+          case 'cloud.list': return remoteList.slice();
+          case 'cloud.mkdir': return { ok: true };
+          case 'cloud.delete': deletes++; return { ok: true };
+          case 'cloud.stage.begin': return { id: 'st-idem' };
+          case 'cloud.stage.chunk': return { bytes: 0 };
+          case 'cloud.stage.end': return { file: 'C:/tmp/st.bin' };
+          case 'cloud.upload': uploads++; return { path: a.remote, size: 0, md5: 'md5A' };
+          default: return {};
+        }
+      };
+      window.zenus = {
+        postMessage(raw) {
+          const m = JSON.parse(raw);
+          const data = respond(m);
+          cbs.forEach((cb) => cb({ data: JSON.stringify({ id: m.id, ok: true, data }) }));
+        },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); },
+      };
+      CTRL = null;
+      clearTimeout(cloudTimer); cloudTimer = null;
+
+      // ① 同名但云端大小不同（999 vs 本地 10）→ 先删再传
+      const matA = { id: 'idem-a.pdf|10', name: 'idem-a.pdf', kind: 'pdf', bytes: 10, blob: new Uint8Array(10) };
+      await matPut(matA);
+      for (let i = 0; i < 40 && (await cloudQueueStats()).queued === 0; i++) await new Promise(r => setTimeout(r, 50));
+      remoteList = [{ name: cloudDocId(matA.id) + '.pdf', size: 999, md5: 'other', fsId: 1 }];
+      await cloudSyncOnce({ force: true });
+      const afterA = { uploads, deletes };
+      const recA = await matGet(matA.id);
+
+      // ② 同名同大小同 md5 → 跳过，不删不传
+      const matB = { id: 'idem-b.pdf|20', name: 'idem-b.pdf', kind: 'pdf', bytes: 20, blob: new Uint8Array(20),
+                     cloud: { md5: 'md5B' } };
+      await matPut(matB);
+      for (let i = 0; i < 40 && (await cloudQueueStats()).queued === 0; i++) await new Promise(r => setTimeout(r, 50));
+      remoteList = [{ name: cloudDocId(matB.id) + '.pdf', size: 20, md5: 'md5B', fsId: 2 }];
+      await cloudSyncOnce({ force: true });
+      const afterB = { uploads, deletes };
+
+      // ③ 同名同大小但 md5 不同 → 必须重传（md5 判据，旧码只有 size 会漏）
+      const matC = { id: 'idem-c.pdf|30', name: 'idem-c.pdf', kind: 'pdf', bytes: 30, blob: new Uint8Array(30),
+                     cloud: { md5: 'md5C' } };
+      await matPut(matC);
+      for (let i = 0; i < 40 && !(await cloudqAll()).some(x => x.id === matC.id); i++) await new Promise(r => setTimeout(r, 50));
+      remoteList = [{ name: cloudDocId(matC.id) + '.pdf', size: 30, md5: 'DIFFERENT', fsId: 3 }];
+      await cloudSyncOnce({ force: true });
+      const afterC = { uploads, deletes };
+
+      // ④ 老桥：cloud.list 回文件名字符串（大小未知）→ 按同名跳过，不删不传
+      const matD = { id: 'idem-d.pdf|40', name: 'idem-d.pdf', kind: 'pdf', bytes: 40, blob: new Uint8Array(40) };
+      await matPut(matD);
+      // 等这一条真的进队（队列里可能还有别的失败项，别用 queued===0 当判据）
+      for (let i = 0; i < 40 && !(await cloudqAll()).some(x => x.id === matD.id); i++) await new Promise(r => setTimeout(r, 50));
+      remoteList = [cloudDocId(matD.id) + '.pdf'];      // 字符串 = 200042 老桥形状
+      await cloudSyncOnce({ force: true });
+      const afterD = { uploads, deletes };
+
+      // 收尾
+      await matDelete(matA.id); await matDelete(matB.id); await matDelete(matC.id); await matDelete(matD.id);
+      for (const it of await cloudqAll()) await cloudqDel(it.id);
+      clearTimeout(cloudTimer); cloudTimer = null;
+      window.zenus = undefined; CTRL = null;
+      return { afterA, afterB, afterC, afterD, cloudA: (recA && recA.cloud) || {} };
+    `);
+    check('云端书库 ⑤ 同名不同大小 → 先 filemanager delete 再重传（旧码按名跳过，必挂）',
+      cqIdem.afterA.uploads === 1 && cqIdem.afterA.deletes === 1 && cqIdem.cloudA.md5 === 'md5A', cqIdem);
+    check('云端书库 ⑤b 同名同大小同 md5 → 跳过，不删不传',
+      cqIdem.afterB.uploads === 1 && cqIdem.afterB.deletes === 1, cqIdem);
+    check('云端书库 ⑤c 同名同大小但 md5 不同 → 仍要先删再传（只按 size 的旧码必挂）',
+      cqIdem.afterC.uploads === 2 && cqIdem.afterC.deletes === 2, cqIdem.afterC);
+    check('云端书库 ⑤d 老桥回字符串（大小未知）→ 按同名跳过，绝不删了重传（2026-12-01 审）',
+      cqIdem.afterD.uploads === 2 && cqIdem.afterD.deletes === 2, cqIdem.afterD);
+
+    // ── 漫画云端往返（2026-12-01 尾巴 §1）──────────────────────────
+    // 上传端用真正的 importComicZip 造一份漫画（zip 里 img/ 两张图），拿它的原始 id；
+    // 再模拟「另一台设备：本机没有、云端书库有」，走 cloudDownload 拉回来。
+    // 旧代码必挂：下载侧只写 blob、不还原 images，kind 还会被 cloudKindOf 判成 text。
+    const comicRt = await probe('漫画云端往返', `
+      await ensureJSZip();
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const bytes = (() => { const bin = atob(png); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; })();
+      const zip = new JSZip();
+      zip.file('manifest.json', JSON.stringify({ title: '往返漫画', pageUrl: 'https://example.com/c/rt' }));
+      zip.file('img/0001.png', bytes);
+      zip.file('img/0002.png', bytes);
+      const zipBlob = await zip.generateAsync({ type: 'blob' });
+      const zipUrl = URL.createObjectURL(zipBlob);
+
+      // 上传端：导入一次，记下原始 id（= 位置键）与图片数
+      await importComicZip(new File([zipBlob], '往返漫画.zip'));
+      await new Promise(r => setTimeout(r, 200));
+      const orig = (await matAll()).find(m => m.kind === 'comic' && m.name === '往返漫画');
+      const origId = orig ? orig.id : '';
+      const origImgs = orig ? orig.images.length : 0;
+
+      // 假桥：cloud.download 把字节挂到本地 URL 上交给网页 fetch（复用 pendingFile 那套形状）
+      const cbs = [];
+      const respond = (m) => {
+        switch (m.cmd) {
+          case 'cloud.download': return { name: '往返漫画.zip', mime: 'application/zip', url: zipUrl, size: zipBlob.size };
+          case 'clearPending': return { ok: true };
+          default: return {};
+        }
+      };
+      window.zenus = {
+        postMessage(raw) {
+          const m = JSON.parse(raw);
+          const data = respond(m);
+          cbs.forEach((cb) => cb({ data: JSON.stringify({ id: m.id, ok: true, data }) }));
+        },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); },
+      };
+      CTRL = null;
+
+      // 另一台设备：删掉本机那份，云端书库留一条 kind=comic 的记录（key = 原 id）
+      await matDelete(origId);
+      const docId = 'mcomic0000000001';
+      saveJSON(LS.cloudOnly, [{
+        docId, key: origId, name: '往返漫画', fileName: docId + '.bin', kind: 'comic',
+        size: zipBlob.size, md5: 'cm', path: '/apps/Aegis/zenus/' + currentPersonId() + '/books/' + docId + '.bin',
+        uploadedAt: Date.now(),
+      }]);
+      const ok = await cloudDownload(docId, null);
+      await new Promise(r => setTimeout(r, 200));
+      const got = (await matAll()).find(m => m.id === origId);
+      let posKey = '';
+      if (got) { openComicMaterial(got); posKey = RDR.key; }   // 位置键 = 材料 id
+      const result = {
+        ok, origId, origImgs, gotId: got && got.id, kind: got && got.kind,
+        imgs: got && got.images ? got.images.length : 0,
+        hasBlob: !!(got && got.blob), pageUrl: got && got.pageUrl,
+        imgsBlob: !!(got && got.images && got.images.every(x => x instanceof Blob)),
+        comicUrls: (RDR.comicUrls || []).length,
+        posKey, rowGone: cloudOnlyList().length === 0,
+      };
+      URL.revokeObjectURL(zipUrl);
+      if (got) await matDelete(got.id);
+      for (const it of await cloudqAll()) await cloudqDel(it.id);
+      saveJSON(LS.cloudOnly, []);
+      clearTimeout(cloudTimer); cloudTimer = null;
+      window.zenus = undefined; CTRL = null;
+      resetBook(); state.tab = 'reader'; render();
+      return result;
+    `);
+    check('漫画云端往返：下载 zip 重新解包成 images、保留原 id、位置键一致（旧码必挂）',
+      comicRt.ok === true && comicRt.gotId === comicRt.origId && comicRt.kind === 'comic'
+        && comicRt.imgs === 2 && comicRt.origImgs === 2 && comicRt.hasBlob === true
+        && comicRt.imgsBlob === true && comicRt.comicUrls === 2
+        && comicRt.pageUrl === 'https://example.com/c/rt'
+        && comicRt.posKey === comicRt.origId && comicRt.rowGone === true, comicRt);
+
     // 冷启动记住上次的人：切到 B → 重新导航（同一 profile，localStorage 还在）→ 应该还在 B
     await probe('家庭账户 · 冷启动前置', `
       if (currentPersonId() !== window.__famIdB) await switchPerson(window.__famIdB);
@@ -3080,7 +3281,8 @@ class CDP {
   }
 
   const bad = results.filter((r) => !r.ok);
-  console.log(`\n${results.length - bad.length}/${results.length} 通过`);
+  const skipped = results.filter((r) => r.skipped).length;
+  console.log(`\n${results.length - bad.length - skipped}/${results.length} 通过${skipped ? ' · ' + skipped + ' SKIP（外网不可达）' : ''}`);
   if (bad.length) { console.log('失败项：' + bad.map((b) => b.name).join('；')); process.exit(1); }
   process.exit(0);
 })().catch((e) => {

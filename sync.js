@@ -136,6 +136,9 @@ window.ZSync = (function () {
       origName: String(c.origName || c.name || ''),     // 还原用的原名
       size,
       md5: String(c.md5 || ''),
+      // kind 跟着 cloud 走：顶层 kind 会在记录合并里被更新的记录整条盖掉（LWW），
+      // 丢了就让漫画按文本入库、打开白屏（2026-12-01 审）。
+      kind: String(c.kind || ''),
       uploadedAt: Number(c.uploadedAt || c.at) || 0,
       path: String(c.path),
     };

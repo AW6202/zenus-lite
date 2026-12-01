@@ -1292,10 +1292,13 @@ function errText(e) { return String((e && e.message) || e); }
 
 /** 「有字节材料」= 真存了文件的那种；纯 chapters 的网页长文不算（§3 P3：不上传）。 */
 function matHasBytes(r) {
-  // 漫画（kind=comic）本期不自动传：云端存的是整包 zip，下载侧不还原 images，
-  // 拉回来是打不开的材料、位置键也对不上（2026-12-01 审）。等漫画往返单独做。
-  if (r && r.kind === 'comic') return false;
-  return !!(r && !r.tooBig && (r.blob || (r.images && r.images.length)));
+  // 2026-12-01 尾巴 §1：漫画往返已做（下载侧复用 parseComicZipBytes 还原 images、保留 entry.key）。
+  // 但漫画**必须有整包 zip（blob）**才进上传队列：2026-11-26 之前的老漫画只有 images，
+  // 上传时 `m.blob || m.images[0]` 会拿第一张图顶替整包 —— 多图长度不符永久失败、
+  // 单图会传出一张 JPEG 冒充漫画，别的设备拉下来解包直接报错（2026-12-01 审）。
+  if (!r || r.tooBig) return false;
+  if (r.kind === 'comic') return !!r.blob;
+  return !!(r.blob || (r.images && r.images.length));
 }
 
 /**
@@ -1375,6 +1378,9 @@ async function cloudEnqueue(rec) {
   if (!nativePort()) return false;              // 浏览器里没有桥：不建队列（§3 #7）
   if (!matHasBytes(rec)) return false;
   const size = matBytes(rec);
+  // §2.3：「已经传过」= 大小一致。本地没有 md5（材料落库从不写 rec.md5），判据只按 size；
+  // 云端 md5 只在差集同步里与 cloud.md5 比（那里两边都有）。别写成"两边都有 md5 再比"——
+  // 那句在这里恒真，属于假判据（2026-12-01 审）。
   if (rec.cloud && rec.cloud.path && Number(rec.cloud.size) === size) return false;
   // 已排队就只更新名字/大小：tries/nextAt/failed 必须保住 —— 否则点开书读一下
   // （matTouch→matPut→这里）就把 5 次上限和退避清零，「失败 M」永远留不住。
@@ -3246,7 +3252,15 @@ async function cloudSyncOnce(opts) {
       remote = (await nativeCall('cloud.list', { dir }, 60000)) || [];
       // 目录还不存在时百度回错误码、桥抛错：当成空清单，后面 mkdir 会建出来
     } catch { remote = []; }
-    const remoteSet = new Set((Array.isArray(remote) ? remote : []).map((x) => String(x)));
+    // §2：原生 cloud.list 回 {name,size,md5,fsId} 对象。用 Map<name,{size,md5}> 代替 Set<name>。
+    // 兼容口径：200042 的老桥会把整表序列化成一整个字符串（不是字符串数组），Array.isArray 为假
+    // → 走空清单（= 老行为，不删不丢数据）；元素级的 string 分支只是防御未来的中间形状。
+    // 大小未知（老桥/缺 size）一律按同名跳过，避免把云端文件删了重传。
+    const remoteMap = new Map();
+    for (const x of (Array.isArray(remote) ? remote : [])) {
+      if (typeof x === 'string') remoteMap.set(x, { size: 0, md5: '' });
+      else if (x && x.name) remoteMap.set(String(x.name), { size: Number(x.size) || 0, md5: String(x.md5 || '') });
+    }
     let mkdirDone = false;
     const ensureRemoteDir = async () => {
       if (mkdirDone) return;
@@ -3271,14 +3285,23 @@ async function cloudSyncOnce(opts) {
       const size = matBytes(m);
       const remotePath = dir + '/' + fname;
       say(`上传 ${sent + failed + 1}/${due.length}：${m.name || ''}`);
-      if (remoteSet.has(fname)) {
-        // 云端已经有这份（可能另一台设备传的）：只把清单补进本地记录，不重传
+      const remoteHit = remoteMap.get(fname);
+      // §2：同名还不够 —— 大小要一致；两边都有 md5 时再比 md5。大小/md5 不一致 → 重传覆盖。
+      const localMd5 = String((m.cloud && m.cloud.md5) || '');
+      // 老桥（200042 的 cloud.list）只回文件名字符串，映射成 size:0 = 未知。
+      // 未知时按同名跳过 —— 否则 PWA 一更新、APK 还没换，就会把云端每个文件先删再传一遍。
+      const knownSize = remoteHit ? (Number(remoteHit.size) || 0) : 0;
+      const sizeSame = !!remoteHit && (knownSize === 0 || knownSize === size);
+      const md5Same = !!remoteHit && (!remoteHit.md5 || !localMd5 || remoteHit.md5 === localMd5);
+      if (remoteHit && sizeSame && md5Same) {
+        // 云端已经有同一份（大小/md5 都对得上，可能另一台设备传的）：只补清单，不重传
         if (!(await matGet(m.id).catch(() => null))) { await cloudqDel(it.id); skipped++; continue; }
         await matPut({
           ...m,
           cloud: {
             provider: 'baidu', docId, path: remotePath, name: fname, origName: m.name || '', size,
-            md5: (m.cloud && m.cloud.md5) || '', uploadedAt: (m.cloud && m.cloud.uploadedAt) || Date.now(),
+            kind: m.kind || '', md5: remoteHit.md5 || localMd5,
+            uploadedAt: (m.cloud && m.cloud.uploadedAt) || Date.now(),
           },
         });
         await cloudqDel(it.id);
@@ -3289,6 +3312,9 @@ async function cloudSyncOnce(opts) {
         await ensureRemoteDir();
         const blob = m.blob || (m.images && m.images[0]);
         const file = await cloudStageBlob(blob, m.name || 'material');
+        // 同名不同内容：百度 precreate 对已存在路径只回 errno=2、不会覆盖（实测 FINDINGS.md）。
+        // 必须是「先暂存 → 再删 → 再传」：暂存失败时云端旧文件还在，窗口只剩 upload 那一段。
+        if (remoteHit) await nativeCall('cloud.delete', { remote: remotePath }, 60000);
         const up = await nativeCall('cloud.upload', { file, remote: remotePath }, 900000);
         if (up && Number(up.size) > 0 && size > 0 && Number(up.size) !== Number(size)) {
           throw new Error('上传长度不符：本地 ' + size + ' / 云端 ' + up.size);
@@ -3300,10 +3326,11 @@ async function cloudSyncOnce(opts) {
           cloud: {
             provider: 'baidu', docId, path: (up && up.path) || remotePath, name: fname,
             origName: m.name || '', size: (up && up.size) || size, md5: (up && up.md5) || '',
+            kind: m.kind || '',
             uploadedAt: Date.now(),
           },
         });
-        remoteSet.add(fname);
+        remoteMap.set(fname, { size: (up && Number(up.size)) || size, md5: (up && up.md5) || '' });
         await cloudqDel(it.id);
         sent++;
       } catch (e) {
@@ -3455,15 +3482,36 @@ async function cloudDownload(docId, btn) {
     if (currentPersonId() !== me || personEpoch !== ep) throw new Error('已切换使用者，取消了入库');
     const name = entry.origName || got.name || entry.name;
     const size = blob.size;
-    await matPut({
-      id: entry.key || (name + '|' + size),   // 记录里的原始 key（普通材料 = docKey(name,size)）
-      name, kind: cloudKindOf(name), bytes: size, blob: new Uint8Array(await blob.arrayBuffer()),
-      shelf: true,
-      cloud: {
-        provider: 'baidu', docId: entry.docId, path: entry.path, name: entry.fileName || '',
-        origName: name, size, md5: entry.md5 || '', uploadedAt: entry.uploadedAt || Date.now(),
-      },
-    });
+    const zipBytes = new Uint8Array(await blob.arrayBuffer());
+    const cloudMeta = {
+      provider: 'baidu', docId: entry.docId, path: entry.path, name: entry.fileName || '',
+      origName: name, size, md5: entry.md5 || '', kind: entry.kind || '',
+      uploadedAt: entry.uploadedAt || Date.now(),
+    };
+    // §1（2026-12-01 尾巴）：漫画的整包 zip 要重新解包成 images，否则拉回来打不开、
+    // 位置键也对不上。判据：记录里标记 kind=comic，或下载回来的文件名是 .zip。
+    // 复用导入侧的 parseComicZipBytes —— 不复制第二份解析逻辑。
+    // kind 正常来自云端清单；兜底：字节是 zip（0x50 0x4b 0x03 0x04 开头）且按扩展名猜不出类型 → 当漫画试
+    const zipMagic = zipBytes.length > 3 && zipBytes[0] === 0x50 && zipBytes[1] === 0x4b
+      && zipBytes[2] === 0x03 && zipBytes[3] === 0x04;
+    const isComic = entry.kind === 'comic' || /\.zip$/i.test(got.name || name || entry.fileName || '')
+      || (zipMagic && cloudKindOf(name) === 'text');
+    if (isComic) {
+      const parsed = await parseComicZipBytes(zipBytes, name);
+      await matPut({
+        id: entry.key || (name + '|' + parsed.bytes),   // 保留记录里的原 key，位置键与上传端一致
+        name: parsed.title || name, kind: 'comic',
+        savedAt: Date.now(), bytes: parsed.bytes, pageUrl: parsed.pageUrl,
+        images: parsed.images, blob: zipBytes, shelf: true,
+        cloud: { ...cloudMeta, origName: parsed.title || name },
+      });
+    } else {
+      await matPut({
+        id: entry.key || (name + '|' + size),   // 记录里的原始 key（普通材料 = docKey(name,size)）
+        name, kind: cloudKindOf(name), bytes: size, blob: zipBytes,
+        shelf: true, cloud: cloudMeta,
+      });
+    }
     nativeCall('clearPending', {}, 3000).catch(() => { /* 清不掉也不影响入库 */ });
     saveJSON(LS.cloudOnly, list.filter((x) => x.docId !== docId));   // 本机有了，从云端书库摘掉
     say('已下载到书架：' + name);
@@ -3561,8 +3609,8 @@ function renderSettings() {
     </div>
 
     <h2>网盘备份（大文件）</h2>
-    <div class="hint">有原文件的书（PDF / 图片 / AZW3）会自动排队传到网盘（<b>差集</b>：云端有的不重传），
-    换台设备在「书架」页底部能看到并下载回来。EPUB、DOCX、漫画和网页长文只存章节或格式特殊，本期不自动传（阅读进度照常同步）。</div>
+    <div class="hint">有原文件的书（PDF / 图片 / AZW3 / 漫画）会自动排队传到网盘（<b>差集</b>：云端有的不重传），
+    换台设备在「书架」页底部能看到并下载回来（漫画下载后自动解包、阅读位置接上）。EPUB、DOCX 和网页长文只存章节、没有原文件字节，不自动传（阅读进度照常同步）。</div>
     <div class="hint" id="cloudStatus">正在检查…</div>
     <label class="f">百度网盘 AppKey</label>
     <input class="t" id="s-bapp" value="${esc(settings.baiduAppKey || '')}" placeholder="开放平台的应用 AppKey">
@@ -4551,7 +4599,8 @@ async function syncRecords() {
       archive: null,
       position: readPositions[m.id],          // 材料的阅读位置键就是 name|大小
       device: deviceId(),
-      cloud: m.cloud ? { ...m.cloud, docId, origName: m.cloud.origName || m.name } : null,
+      cloud: m.cloud ? { ...m.cloud, docId, kind: m.kind || (m.cloud && m.cloud.kind) || '',
+                         origName: m.cloud.origName || m.name } : null,
     });
   }
   // P1（2026-11-30）：复习状态（srs 表）纳入记录级同步。一张卡一条
@@ -4623,6 +4672,7 @@ async function syncRecords() {
       key: rec.key || '',
       name: rec.cloud.origName || rec.name || '',
       fileName: rec.cloud.name || '',
+      kind: (rec.cloud && rec.cloud.kind) || rec.kind || '',   // cloud 里的 kind 受 pickCloud 保护，顶层 kind 会被记录 LWW 冲掉
       size: Number(rec.cloud.size) || 0,
       md5: rec.cloud.md5 || '',
       path: rec.cloud.path,
@@ -10990,17 +11040,20 @@ async function openPendingFileInner() {
 
 // ── 漫画：zip（manifest.json + img/xxxx.jpg）→ 材料库 ──────
 // 解包成 Blob 存进 IndexedDB，阅读器离线可读；任何一张解码失败都不算整份失败。
-async function importComicZip(file) {
-  // 先看 File.size：超限只留元数据，不把整包读进内存
-  if ((file.size || 0) > MAT_MAX_BYTES) {
-    await matStoreTooBig(file, 'comic');
-    throw new Error('这一章超过 30MB，只记住了名字（太大 · 未保存内容），请换小一点的文件');
-  }
+/**
+ * 把漫画 zip 的字节解包成可入库字段（2026-12-01 尾巴 §1）。
+ * 导入（importComicZip）和云端下载（cloudDownload）共用这一份解析，避免两处漂移——
+ * 以前只有导入侧会还原 images，下载侧把整包 zip 塞进 blob 就完事，拉回来打不开。
+ * 只解析、不入库、不渲染；超限时抛错，由调用方决定怎么记「太大」元数据。
+ * @param {Uint8Array} zipBytes 原始 zip 字节
+ * @param {string} fallbackName 没有 manifest.json 时兜底的标题（一般是文件名）
+ * @returns {Promise<{images:Blob[], bytes:number, title:string, pageUrl:string}>}
+ */
+async function parseComicZipBytes(zipBytes, fallbackName) {
   await ensureJSZip();
-  const zipBytes = new Uint8Array(await file.arrayBuffer()).slice();
   const zip = await JSZip.loadAsync(zipBytes);
   const mf = zip.file('manifest.json');
-  let meta = { title: String(file.name || '').replace(/\.zip$/i, ''), pageUrl: '' };
+  let meta = { title: String(fallbackName || '').replace(/\.zip$/i, ''), pageUrl: '' };
   if (mf) {
     try { meta = Object.assign(meta, JSON.parse(await mf.async('string'))); } catch { /* 清单坏了就用文件名 */ }
   }
@@ -11011,26 +11064,39 @@ async function importComicZip(file) {
   entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   if (!entries.length) throw new Error('压缩包里没有图片');
 
-  const blobs = [];
+  const images = [];
   let bytes = 0;
   for (const entry of entries) {
     const b = await entry.async('blob');
     bytes += b.size;
-    if (bytes > MAT_COMIC_MAX_BYTES) {
-      await matStoreTooBig(file, 'comic');
-      throw new Error('这一章超过 30MB，只记住了名字（太大 · 未保存内容），请换小一点的文件');
-    }
-    blobs.push(b);
+    if (bytes > MAT_COMIC_MAX_BYTES) throw new Error('这一章超过 30MB（太大 · 未保存内容）');
+    images.push(b);
   }
-  const id = 'comic:' + (meta.pageUrl || meta.title || file.name) + '|' + bytes;
+  return { images, bytes, title: meta.title || '漫画', pageUrl: meta.pageUrl || '' };
+}
+
+async function importComicZip(file) {
+  // 先看 File.size：超限只留元数据，不把整包读进内存
+  if ((file.size || 0) > MAT_MAX_BYTES) {
+    await matStoreTooBig(file, 'comic');
+    throw new Error('这一章超过 30MB，只记住了名字（太大 · 未保存内容），请换小一点的文件');
+  }
+  const zipBytes = new Uint8Array(await file.arrayBuffer()).slice();
+  let parsed;
+  try { parsed = await parseComicZipBytes(zipBytes, file.name); }
+  catch (e) {
+    if (/30MB/.test(String(e.message))) await matStoreTooBig(file, 'comic');
+    throw e;
+  }
+  const id = 'comic:' + (parsed.pageUrl || parsed.title || file.name) + '|' + parsed.bytes;
   const rec = {
     id,
-    name: meta.title || '漫画',
+    name: parsed.title,
     kind: 'comic',
     savedAt: Date.now(),
-    bytes,
-    pageUrl: meta.pageUrl || '',
-    images: blobs,
+    bytes: parsed.bytes,
+    pageUrl: parsed.pageUrl,
+    images: parsed.images,
     blob: zipBytes,   // 原始数据也留一份，重开不用再选文件
   };
   await matPut(rec);
@@ -11038,7 +11104,7 @@ async function importComicZip(file) {
   state.tab = 'reader';
   render();
   openComicMaterial(rec);
-  return blobs.length;
+  return parsed.images.length;
 }
 
 
