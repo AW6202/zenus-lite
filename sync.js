@@ -23,6 +23,8 @@ window.ZSync = (function () {
   // v2 及以前是「两个写者写同一个文件」：整包层写 progress/known/userCards，
   // 记录层紧接着把它覆盖成 records/srs —— 卡片和生词每次同步都被抹掉。
   // v4（2026-12-01 同步护栏）：learner 增 knownDeleted / matDeleted 两本墓碑账（删除跨设备）。
+  // 正文同步（2026-12-01 第二单）：learner 再增 texts 索引；**不升 schema** —— 字段可缺省，
+  // 老设备文件没有 texts 就当空对象（cleanLearner 会把缺字段补成 {}）。
   // 升 schema 只为「新文件带上字段」；读老文件不认 schema 数字，缺字段一律当空对象。
   const SCHEMA = 4;
   const CACHE_KEY = 'zenus.ghcache.v1';
@@ -52,7 +54,27 @@ window.ZSync = (function () {
   // 的「改过的卡」（pack 卡是同一份 pack.json，不用同步）；deleted = 卡片墓碑。
   function emptyLearner() {
     return { progress: {}, log: [], known: {}, userCards: [], overrides: [], deleted: [],
-             knownDeleted: {}, matDeleted: {} };
+             knownDeleted: {}, matDeleted: {}, texts: {} };
+  }
+
+  // 正文索引（2026-12-01 第二单）：{ <docId>: { name, kind, key, size, savedAt, tooBig? } }。
+  // 只存索引，章节字节另外放 <人>/texts/<docId>.json —— 设备文件不能被几 MB 正文撑爆。
+  // 缺字段当空；tooBig 只在真为 true 时带（超限条目永不上传，也不进「拉取正文」列表）。
+  function cleanTexts(v) {
+    const o = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+    const out = {};
+    for (const [docId, e] of Object.entries(o)) {
+      if (!docId || !e || typeof e !== 'object' || Array.isArray(e)) continue;
+      out[docId] = {
+        name: String(e.name || ''),
+        kind: String(e.kind || ''),
+        key: String(e.key || ''),
+        size: Number(e.size) || 0,
+        savedAt: Number(e.savedAt) || 0,
+        ...(e.tooBig === true ? { tooBig: true } : {}),
+      };
+    }
+    return out;
   }
 
   // 墓碑账是 { key: ts }：只留非空 key + 正时间戳，坏值不能把合并拖成 NaN。
@@ -79,6 +101,7 @@ window.ZSync = (function () {
       deleted: arr(l.deleted, (x) => !!x),
       knownDeleted: tombMap(l.knownDeleted),
       matDeleted: tombMap(l.matDeleted),
+      texts: cleanTexts(l.texts),
     };
   }
 
@@ -135,6 +158,13 @@ window.ZSync = (function () {
       if (!md[id] || Number(ts) > Number(md[id])) md[id] = Number(ts);
     }
     out.matDeleted = md;
+    // 正文索引（§1.1）：同一 docId 取 savedAt 新的；缺字段 cleanTexts 已补成 0，
+    // 老设备文件没有 texts 不会把新索引顶掉。时间相同留 a（稳定，不来回翻）。
+    out.texts = { ...a.texts };
+    for (const [docId, e] of Object.entries(b.texts)) {
+      const cur = out.texts[docId];
+      if (!cur || (Number(e.savedAt) || 0) > (Number(cur.savedAt) || 0)) out.texts[docId] = e;
+    }
     // 卡片：一张一条，updatedAt 新者胜（同一张卡在两台设备上都改过时，后改的赢）
     const pickLater = (xs, ys) => {
       const m = new Map();
@@ -503,6 +533,32 @@ window.ZSync = (function () {
   }
 
   /**
+   * §1.3：从 learner.texts 索引里算「另一台要拉取的正文」清单。
+   * 排除：本机已有（按 key 或 docId）、tooBig（没有云端字节可拉）、被材料墓碑压住的条目。
+   * 只出清单，**不删索引、不删云端 texts 文件** —— 别的设备还要用。
+   */
+  function textOnlyOf(texts, localIds, matDeleted) {
+    const local = new Set(localIds || []);
+    const out = [];
+    for (const [docId, e] of Object.entries(texts || {})) {
+      if (!e || e.tooBig === true) continue;
+      const savedAt = Number(e.savedAt) || 0;
+      if (local.has(e.key) || local.has(docId)) continue;
+      if (matTombNewer(matDeleted, docId, savedAt)) continue;
+      out.push({
+        type: 'text', docId,
+        key: e.key || docId,
+        name: e.name || '',
+        kind: e.kind || '',
+        size: Number(e.size) || 0,
+        savedAt,
+      });
+    }
+    out.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+    return out;
+  }
+
+  /**
    * 防抖排期：距 firstAt 超过 maxWait 就立即跑（返回 0），否则等 wait 毫秒；
    * 接近上限时把 wait 截到剩余窗口，否则「每次写都重排 60s」会在 179s 处再推 60s，
    * 3 分钟上限就不成立了（§3 验收点）。firstAt=0 / now 缺失按 0 处理，
@@ -519,10 +575,10 @@ window.ZSync = (function () {
 
   return {
     SCHEMA, pathOf, dirOf, safeName, emptyState,
-    emptyLearner, cleanLearner, mergeLearner,
+    emptyLearner, cleanLearner, cleanTexts, mergeLearner,
     recordOf, mergeRecord, mergeStates, unionHistory,
     githubDriver, oneDriveDriver, ghTransport: githubDriver,   // ghTransport 是旧名，留一版兼容
     b64encode, b64decode, syncNow,
-    singleFlight, debounceDelay, matTombNewer, cloudOnlyOf,
+    singleFlight, debounceDelay, matTombNewer, cloudOnlyOf, textOnlyOf,
   };
 })();

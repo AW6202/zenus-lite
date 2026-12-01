@@ -147,6 +147,7 @@ const DEFAULT_SETTINGS = {
   syncAttempt: 0,     // §1：每次跑完都更新（不论成败）——回前台 5 分钟门控用这个，失败后还能重试
   syncError: '',      // 整轮失败原因（成功即清空）；既有行为不动
   syncRecordsError: '', // §1：书记录同步失败原因（rec.error；成功即清空）
+  textsError: '',     // 正文同步 §1.2：上传失败原因（成功即清空）；设置页红字常驻
   searchKey: '',
   visionBase: 'https://api.siliconflow.cn/v1',
   visionModel: 'Qwen/Qwen3-VL-8B-Instruct',
@@ -664,6 +665,15 @@ function learnerCounts() {
 
 async function loadLearnerMeta() {
   const meta = await idbGet('meta', 'migration');
+  // §1.1 正文索引存在 learner 快照里（IDB meta，不单独占 LS 键）：
+  // 重启后没同步也能列出「云端书库」的正文行；老库没有这个键就保持空。
+  try {
+    const ti = await idbGet('meta', 'texts-index');
+    if (ti && ti.texts) {
+      texts = (window.ZSync && typeof ZSync.cleanTexts === 'function')
+        ? ZSync.cleanTexts(ti.texts) : ti.texts;
+    }
+  } catch { /* 老库 / 读失败：按空索引走 */ }
   if (!meta) return false;
   state.learner.migratedAt = Number(meta.migratedAt) || 0;
   state.learner.counts = meta.counts || {};
@@ -902,6 +912,8 @@ async function switchPerson(id) {
   // 2) 挡住一切旧人写入（复习/测验/自动生成都看 state.learner.ready）
   state.learner.ready = false;
   // 3) 改 currentPerson（设备级 settings）；切完冷启动直接进这个人
+  // 正文索引按人暂存：会话内切回来还在；不写 LS（走 learner 快照）
+  textsByPerson.set(__personId, texts);
   __personId = id;
   personEpoch++;                                   // 飞行中的云上传/下载全部作废
   if (cloudTimer) { clearTimeout(cloudTimer); cloudTimer = null; }
@@ -912,6 +924,7 @@ async function switchPerson(id) {
   known = loadJSON(LS.known, {});
   knownDeleted = loadJSON(LS.knownDeleted, {});
   matDeleted = loadJSON(LS.matDeleted, {});
+  texts = textsByPerson.get(id) || {};
   userCards = loadJSON(LS.userCards, []);
   reviewLog = loadJSON(LS.log, []);
   state.inbox = loadJSON(LS.inbox, []);
@@ -1123,6 +1136,15 @@ async function applyBundle(data, plan) {
   return { ...plan, backupKey: LEARN_BACKUP_PREFIX + stamp };
 }
 
+/** §1.1：正文索引写进 learner 快照（IDB meta 的独立键，不碰 migration meta）。 */
+async function persistTextsIndex() {
+  if (!state.learner || !state.learner.ready) return false;
+  try {
+    await idbPut('meta', { key: 'texts-index', texts: JSON.parse(JSON.stringify(texts || {})) });
+    return true;
+  } catch { return false; }
+}
+
 async function persistLearnerSnapshot() {
   if (!state.learner.ready) return false;
   const writes = [];
@@ -1145,6 +1167,11 @@ let known = loadJSON(LS.known, {});   // 已掌握词表：下次抓生词时跳
 // 与 known 一样按人分区（LS Proxy），切人时必须一起换，否则 A 的墓碑会压掉 B 的词。
 let knownDeleted = loadJSON(LS.knownDeleted, {});
 let matDeleted = loadJSON(LS.matDeleted, {});
+// §1.1 正文索引：{ <docId>: { name, kind, key, size, savedAt, tooBig? } }。
+// 按人分区走内存（会话内切来切回不丢）；**不单独存 LS** —— 它随 learner 快照跨设备走，
+// 重启后由同步合回来。章节字节不进这里，只在 <人>/texts/<docId>.json。
+let texts = {};
+const textsByPerson = new Map();
 let userCards = loadJSON(LS.userCards, []);  // 阅读时自己存的卡
 let reviewLog = loadJSON(LS.log, []);
 let settings = { ...DEFAULT_SETTINGS, ...loadJSON(LS.settings, {}) };
@@ -2806,6 +2833,13 @@ async function renderShelfTab() {
       cloudDownload(b.dataset.cloudDl, b);
     };
   });
+  // 正文的「拉取正文」按钮：GitHub 通道两端都通，App 与浏览器共用同一个处理函数
+  view.querySelectorAll('[data-text-pull]').forEach((b) => {
+    b.onclick = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      textPull(b.dataset.textPull, b);
+    };
+  });
 
   document.querySelectorAll('#shelfFilters button').forEach((b) => {
     b.onclick = () => { state.shelfFilter = b.dataset.filter; render(); };
@@ -3446,11 +3480,15 @@ async function refreshCloudQueueHint() {
 // ── 云端书库（记录里有 cloud、本机材料库没有的）──────────────
 function cloudOnlyList() {
   const raw = loadJSON(LS.cloudOnly, []);
-  // §2.2：清单里哪怕还留着墓碑 id，读的时候也按墓碑 ts 摘掉（不删云端文件）。
+  // §2.2：清单里哪怕还留着墓碑 id，读的时候也按墓碑 ts 摘掉（不删云端文件/不删索引）。
+  // §1.4：正文行（type='text'）按 savedAt 比墓碑；超限条目没有云端字节，一律不给拉取。
   return Array.isArray(raw) ? raw.filter((x) => {
-    if (!x || !x.docId || !x.path) return false;
+    if (!x || !x.docId) return false;
+    const isText = x.type === 'text';
+    if (isText ? (x.tooBig === true || !x.key) : !x.path) return false;
+    const at = isText ? (Number(x.savedAt) || 0) : (Number(x.uploadedAt) || 0);
     const t = Number(matDeleted[x.docId]) || 0;
-    return !(t > 0 && t > (Number(x.uploadedAt) || 0));
+    return !(t > 0 && t > at);
   }) : [];
 }
 
@@ -3495,17 +3533,26 @@ function cloudLibHtml() {
       + '</div>';
   }
   const rows = list.map((x) => {
-    const action = native
-      ? `<button class="btn" data-cloud-dl="${esc(x.docId)}" style="width:auto;padding:4px 10px;font-size:12px">下载</button>`
-      : `<a class="btn ghost" href="${esc(baiduPanLink(x.path))}" target="_blank" rel="noopener"`
-        + ' style="width:auto;padding:4px 10px;font-size:12px">网盘</a>';
+    const isText = x.type === 'text';
+    // 正文走 GitHub 通道：App 与浏览器都能拉，不能像百度行那样只在 App 里给按钮。
+    const action = isText
+      ? `<button class="btn" data-text-pull="${esc(x.docId)}" style="width:auto;padding:4px 10px;font-size:12px">拉取正文</button>`
+      : native
+        ? `<button class="btn" data-cloud-dl="${esc(x.docId)}" style="width:auto;padding:4px 10px;font-size:12px">下载</button>`
+        : `<a class="btn ghost" href="${esc(baiduPanLink(x.path))}" target="_blank" rel="noopener"`
+          + ' style="width:auto;padding:4px 10px;font-size:12px">网盘</a>';
+    const tag = isText ? '正文' : '网盘文件';
+    const detail = isText
+      ? '正文（无原文件）· ' + esc(x.kind || 'text') + ' · ' + esc(fmtSizeShort(x.size))
+      : esc(fmtSizeShort(x.size)) + ' · ' + esc(fmtWhen(x.uploadedAt));
     return `<div class="it"><span>${esc(x.name || '(未命名)')}`
-      + `<small> · ${esc(fmtSizeShort(x.size))} · ${esc(fmtWhen(x.uploadedAt))}</small></span>${action}</div>`;
+      + `<small> · ${tag} · ${detail}</small></span>${action}</div>`;
   }).join('');
-  const tip = native
+  const tip = (native
     ? '这些书云端有、这台设备上没有：点「下载」拉回本机（还原原文件名，阅读位置自动接上）。'
-    : '电脑端不能直接下载：点「网盘」去百度网盘下，下完导入即可接上阅读位置。'
-      + '（电脑上手动导入的书不会自动上传 —— 浏览器里没有桥。）';
+    : '电脑端不能直接下载网盘文件：点「网盘」去百度网盘下，下完导入即可接上阅读位置。'
+      + '（电脑上手动导入的书不会自动上传 —— 浏览器里没有桥。）')
+    + ' 两类行：<b>网盘文件</b>（有原文件）与<b>正文</b>（无原文件，点「拉取正文」，App 与浏览器都能用）。';
   return `<h2>云端书库（${list.length}）</h2>`
     + `<div class="hint">${tip}</div><div class="hint" id="cloudMsg"></div><div class="list">${rows}</div>`;
 }
@@ -3584,6 +3631,56 @@ async function cloudDownload(docId, btn) {
 }
 
 
+/**
+ * §1.3：按需拉取一份无原文件的正文（人工点，绝不做后台自动拉）。
+ * 字节在 <人>/texts/<docId>.json，索引在 learner.texts —— **两端都走 GitHub**，
+ * 不依赖原生桥，所以浏览器里也能点。入库 id 必须是索引里的 key，否则阅读位置接不上。
+ */
+async function textPull(docId, btn) {
+  const entry = cloudOnlyList().find((x) => x.type === 'text' && x.docId === docId);
+  if (!entry) return toast('这条正文不在云端书库了，先同步一次');
+  const msg = $('#cloudMsg');
+  const say = (t) => { if (msg) msg.textContent = t; };
+  if (btn) { btn.disabled = true; btn.textContent = '拉取中…'; }
+  const me = currentPersonId(), ep = personEpoch;
+  try {
+    const driver = syncDriverFor();
+    const path = ZSync.dirOf(me) + '/texts/' + ZSync.safeName(docId) + '.json';
+    const file = await driver.get(path);
+    if (!file) {
+      say('云端没有这份正文，等原设备同步一次');
+      toast('云端没有这份正文，等原设备同步一次');
+      return false;
+    }
+    const payload = JSON.parse(ZSync.b64decode(file.content));
+    if (!payload || !Array.isArray(payload.chapters) || !payload.chapters.length) {
+      throw new Error('云端正文没有章节内容');
+    }
+    if (currentPersonId() !== me || personEpoch !== ep) throw new Error('已切换使用者，取消了入库');
+    const name = payload.name || entry.name || '未命名正文';
+    await matPut({
+      id: entry.key || docId,          // 与记录/索引里的 key 一致：阅读位置键 name|size 才接得上
+      name,
+      kind: payload.kind || entry.kind || 'text',
+      chapters: payload.chapters,
+      savedAt: Number(payload.savedAt) || entry.savedAt || Date.now(),
+      shelf: true,
+    });
+    // 本机有了就从云端书库摘掉；**索引保留**，别的设备还要靠它拉取。
+    saveJSON(LS.cloudOnly, cloudOnlyList().filter((x) => !(x.type === 'text' && x.docId === docId)));
+    say('已拉取正文：' + name);
+    toast('已拉取正文：' + name);
+    render();
+    return true;
+  } catch (e) {
+    say('拉取正文失败：' + errText(e));
+    toast('拉取正文失败：' + errText(e));
+    return false;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '拉取正文'; }
+  }
+}
+
 function renderSettings() {
   view.innerHTML = `
     <h2>AI 接口</h2>
@@ -3657,6 +3754,7 @@ function renderSettings() {
     <label class="f">仓库</label>
     <input class="t" id="s-repo" value="${esc(settings.syncRepo)}">
     <div class="hint" id="syncAge" style="margin-top:8px"></div>
+    <div class="hint" id="textsSync" style="margin-top:4px"></div>
     <div class="hint" id="bundleInfo" style="display:none"></div>
     ${settings.devicesBackfillError ? `<div class="hint" id="backfillErr" style="color:#b00">${esc(settings.devicesBackfillError)}</div>` : ''}
     <div class="row" style="margin-top:10px">
@@ -3762,6 +3860,17 @@ function renderSettings() {
       + (stale ? ' —— 数据只在这台设备，换机或清缓存会丢' : '')
       + (settings.syncError ? '；上次失败：' + settings.syncError : '')
       + (recErr ? '；书记录同步失败：' + recErr : '');
+  })();
+  // §1.2 正文同步：失败原因常驻红字（别只 toast 一闪而过），成功给索引份数
+  (function showTextsSync() {
+    const el = $('#textsSync');
+    if (!el) return;
+    const err = String(settings.textsError || '');
+    const big = Object.values(texts || {}).filter((x) => x && x.tooBig === true).length;
+    el.style.color = err ? '#b00020' : '';
+    el.textContent = err ? ('正文同步失败：' + err)
+      : '正文同步：本机索引 ' + Object.keys(texts || {}).length + ' 份'
+        + (big ? '（其中 ' + big + ' 份超限未上传）' : '');
   })();
   showBundleInfo();
   showLearnerStatus();
@@ -4573,6 +4682,7 @@ async function localState() {
     known,
     knownDeleted,
     matDeleted,
+    texts,                 // §1.1：正文索引随 learner 走同一份设备文件
     userCards,
     overrides: state.learner && state.learner.ready ? Object.values(state.learner.overrides || {}) : [],
     deleted: state.learner && state.learner.ready ? [...state.learner.deleted] : [],
@@ -4619,6 +4729,14 @@ async function mergeState(remote) {
     const t = Number(ts) || 0;
     if (!matDeleted[id] || t > Number(matDeleted[id])) { matDeleted[id] = t; changed++; }
   }
+  // §1.1 正文索引：同一 docId 取 savedAt 新的；老设备没有 texts（缺字段）不会冲掉本机索引。
+  // 过一遍 cleanTexts 把坏字段挡在外面；索引不单独存 LS，所以这里只改内存。
+  const incomingTexts = (window.ZSync && typeof ZSync.cleanTexts === 'function')
+    ? ZSync.cleanTexts(remote.texts) : (remote.texts || {});
+  for (const [docId, e] of Object.entries(incomingTexts)) {
+    const cur = texts[docId];
+    if (!cur || (Number(e.savedAt) || 0) > (Number(cur.savedAt) || 0)) { texts[docId] = e; changed++; }
+  }
   // 自己存的卡：交给 upsertCard 统一去重 + 字段合并（同词不同 id 会把进度并过来）
   for (const c of remote.userCards || []) {
     if (!c || !c.front) continue;
@@ -4647,7 +4765,10 @@ async function mergeState(remote) {
     saveJSON(LS.knownDeleted, knownDeleted);
     saveJSON(LS.matDeleted, matDeleted);
     saveJSON(LS.userCards, userCards);
-    if (state.learner && state.learner.ready) persistLearnerSnapshot().catch(() => {});
+    if (state.learner && state.learner.ready) {
+      persistLearnerSnapshot().catch(() => {});
+      persistTextsIndex().catch(() => {});   // §1.1：正文索引跟着 learner 快照落盘
+    }
     renderHeader();
   }
   return changed;
@@ -4756,6 +4877,14 @@ async function syncNowImpl(opts) {
     if (window.ZSync && window.ZConv) {
       try { rec = await syncRecords(); } catch (err) { rec = { error: err.message }; }
     }
+    // §1.2 正文上传：紧随书记录之后，单条失败只进 textsError，不碰 rec/syncLast。
+    if (window.ZSync) {
+      try { await syncTexts(); }
+      catch (err) {
+        settings.textsError = '正文同步失败：' + errText(err);
+        try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+      }
+    }
     // §1（2026-12-01）：syncLast 收回注释本意 —— 只在整轮无 rec.error 时更新。
     // 旧代码无条件写它，quiet 自动同步不弹 toast，用户看到「刚刚同步」其实书记录没上去。
     const recErr = rec && rec.error ? String(rec.error) : '';
@@ -4766,7 +4895,8 @@ async function syncNowImpl(opts) {
     if (!quiet) {
       toast('同步完成：合并 ' + files + ' 台设备，复习更新 ' + pulled + ' 条'
         + (!recErr ? '，书 ' + rec.books + ' 本（墓碑 ' + rec.tombstones + '）' : '')
-        + (recErr ? '；书记录同步失败：' + recErr : ''));
+        + (recErr ? '；书记录同步失败：' + recErr : '')
+        + (settings.textsError ? '；正文上传失败：' + settings.textsError : ''));
     }
     return pulled;
   } catch (err) {
@@ -4911,7 +5041,10 @@ async function syncRecords() {
   // §2.2：墓碑 id 不进云端书库；墓碑 ts 比云端记录的 updatedAt 新才算有效。
   // 用 sync.js 的纯函数，合并在 sync-test 里按两台设备交替验证。
   // 注意别实现成「删云端文件」——这里只从本机清单里摘掉，字节和云端原件都不动。
-  const cloudOnly = ZSync.cloudOnlyOf(r.state.records, mats.map((m) => m.id), matDeleted);
+  const cloudOnly = ZSync.cloudOnlyOf(r.state.records, mats.map((m) => m.id), matDeleted)
+    // §1.3：无原文件正文也进云端书库（索引在 learner.texts，字节在 <人>/texts/）。
+    // 两类行共存：百度行 type 缺省（网盘文件），正文行 type='text'。
+    .concat(ZSync.textOnlyOf(texts, mats.map((m) => m.id), matDeleted));
   saveJSON(LS.cloudOnly, cloudOnly);
   // 远端 srs 落回本机：updatedAt 新者胜；卡被墓碑删掉时同删 srs。
   if (state.learner && state.learner.ready && r.state && r.state.srs) {
@@ -4941,6 +5074,63 @@ async function syncRecords() {
     } catch (err) { state.learner.warn = '复习状态同步落库失败：' + String(err && err.message || err); }
   }
   return { books: Object.keys(r.state.records || {}).length, tombstones: (r.tombstones || []).length, moved };
+}
+
+// ── 正文同步 · 上传（2026-12-01 第二单 §1.2）──────────────────
+// 无原文件的材料（EPUB/DOCX/网页长文只有 chapters）百度通道不传，换设备就看不到。
+// 这里走 GitHub 通道按 docId 上传章节 JSON；**不传原始字节、不动百度队列**。
+const TEXT_MAX = 2 * 1024 * 1024;   // 单份正文 JSON 串长度上限（字符）
+async function syncTexts() {
+  const me = currentPersonId(), ep = personEpoch;
+  let mats = [];
+  try { mats = await matAll(); }
+  catch (err) {
+    settings.textsError = '读本机材料失败：' + errText(err);
+    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    return { uploaded: 0, tooBig: 0, errors: [settings.textsError] };
+  }
+  const driver = syncDriverFor();
+  const dir = ZSync.dirOf(me);
+  const errs = [];
+  let uploaded = 0, tooBig = 0;
+  for (const m of mats) {
+    if (!m || m.tooBig || !Array.isArray(m.chapters) || !m.chapters.length) continue;
+    if (m.blob || m.images) continue;                    // 带原文件/图片的材料走百度通道，不塞正文文件
+    const docId = (m.cloud && m.cloud.docId) || cloudDocId(m.id);
+    if (!docId) continue;
+    // 删除跨设备：墓碑压住的正文不再重传（旧代码只有书记录墓碑，正文会复活）
+    if (ZSync.matTombNewer(matDeleted, docId, Number(m.savedAt) || 0)) continue;
+    const savedAt = Number(m.savedAt) || 0;
+    const payload = { docId, key: m.id, name: m.name || '', kind: m.kind || '',
+                      savedAt, chapters: m.chapters };
+    const json = JSON.stringify(payload);
+    const size = json.length;
+    // 超限：只写索引，云端没有字节可拉 —— 不上传、也不进「拉取正文」列表
+    if (size > TEXT_MAX) {
+      texts[docId] = { name: payload.name, kind: payload.kind, key: m.id,
+                       size, savedAt, tooBig: true };
+      tooBig++;
+      continue;
+    }
+    // 幂等：索引里 savedAt/size 都一样就不发 put（顺序上传，GitHub 有频控）
+    const cur = texts[docId];
+    if (cur && !cur.tooBig && Number(cur.savedAt) === savedAt && Number(cur.size) === size) continue;
+    if (currentPersonId() !== me || personEpoch !== ep) break;   // 切人了：别把 A 的正文写进 B 的目录
+    try {
+      const path = dir + '/texts/' + ZSync.safeName(docId) + '.json';
+      const old = await driver.get(path);                 // 已存在要带 sha，否则 GitHub 409
+      await driver.put(path, json, old && old.sha);
+      texts[docId] = { name: payload.name, kind: payload.kind, key: m.id, size, savedAt };
+      uploaded++;
+    } catch (err) {
+      // 单条失败不拖累其他条，也不拖累书记录同步 —— 只记原因，下一轮重试
+      errs.push(docId + '：' + errText(err));
+    }
+  }
+  settings.textsError = errs.join('；');                  // 成功（含一条都不用传）即清空
+  try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+  await persistTextsIndex();   // 索引落 learner 快照：重启后不发同步也在，云端书库能列出来
+  return { uploaded, tooBig, errors: errs };
 }
 
 let syncTimer = null;

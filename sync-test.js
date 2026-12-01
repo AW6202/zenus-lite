@@ -580,6 +580,65 @@ const FIXTURE = `
       deb.d0 === 60000 && deb.d59 === 60000 && deb.d179 === 1000 && deb.d180 === 0
       && deb.def === 60000, deb);
 
+    // ── 21.（正文 §1.1）索引合并：savedAt 新者胜；缺字段当空；不升 schema ──
+    const txtMerge = await cdp.eval(`return (() => {
+      const m = ZSync.mergeLearner(
+        { texts: { d1: { name:'旧', kind:'epub', key:'k1', size:10, savedAt:100 } } },
+        { texts: { d1: { name:'新', kind:'epub', key:'k1', size:20, savedAt:200 },
+                   d2: { name:'另一本', kind:'md', key:'k2', size:5, savedAt:1 } } });
+      const empty = ZSync.cleanLearner({ texts: null });
+      const bad = ZSync.cleanTexts({ d3: { name:'坏值', savedAt:'oops', size:'12', tooBig:'yes' }, d4: null });
+      return { d1:m.texts.d1, hasD2:!!m.texts.d2, empty:empty.texts, bad:bad.d3, schema:ZSync.SCHEMA };
+    })()`);
+    check('正文索引合并：同 docId 取 savedAt 新者；缺字段当空、坏值不污染；schema 仍 4',
+      txtMerge.d1.savedAt === 200 && txtMerge.d1.size === 20 && txtMerge.d1.name === '新'
+      && txtMerge.hasD2 === true && Object.keys(txtMerge.empty).length === 0
+      && txtMerge.bad.savedAt === 0 && txtMerge.bad.size === 12 && !txtMerge.bad.tooBig
+      && txtMerge.schema === 4, txtMerge);
+
+    // ── 22.（正文 §1.3/§1.4）拉取清单：本机已有 / tooBig / 墓碑压住都不列 ──
+    const txtOnly = await cdp.eval(`return (() => {
+      const texts = {
+        d1: { key:'k1', name:'本机有', kind:'epub', size:10, savedAt:100 },
+        d2: { key:'k2', name:'新正文', kind:'md', size:20, savedAt:300 },
+        d3: { key:'k3', name:'超长文', kind:'web', size:30, savedAt:350, tooBig:true },
+        d4: { key:'k4', name:'删掉的', kind:'docx', size:40, savedAt:400 },
+        d5: { key:'k5', name:'另一篇', kind:'text', size:50, savedAt:250 },
+      };
+      const list = ZSync.textOnlyOf(texts, ['k1'], { d4: 500 });
+      return { ids:list.map(x=>x.docId), first:list[0], still:!!texts.d4 };
+    })()`);
+    check('正文拉取清单：本机已有/tooBig/墓碑压住的不列，按 savedAt 倒序，索引不删',
+      txtOnly.ids.join(',') === 'd2,d5' && txtOnly.first.type === 'text'
+      && txtOnly.first.key === 'k2' && txtOnly.still === true, txtOnly);
+
+    // ── 23.（正文 §1.1）索引随 learner 跨设备往返（不另开文件）──
+    const txtRound = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const A = await ZSync.syncNow({ driver:t, person:'alice', device:'dev-a', records:{},
+        learner:{ texts:{ d1:{ name:'正文.docx', kind:'docx', key:'k1', size:12, savedAt:100 } } }, now:1 });
+      const B = await ZSync.syncNow({ driver:t, person:'alice', device:'dev-b', records:{},
+        learner:{}, now:2 });
+      return { atA:A.state.learner.texts.d1, atB:B.state.learner.texts.d1,
+               schema:B.state.schema, files:[...cloud.keys()] };
+    `);
+    check('正文索引随 learner 到另一台设备（B 缺字段也能拿到，不升 schema）',
+      !!txtRound.atA && !!txtRound.atB && txtRound.atB.name === '正文.docx'
+      && txtRound.atB.key === 'k1' && txtRound.atB.savedAt === 100
+      && txtRound.schema === 4 && txtRound.files.join(',') === 'alice/dev-a.json,alice/dev-b.json', txtRound);
+
+    // ── 24.（正文 §1.4）删除不删索引也不删云端文件，只是不再出现──
+    const txtDel = await cdp.eval(`return (() => {
+      const texts = { d1: { key:'k1', name:'A', kind:'epub', size:10, savedAt:100 } };
+      const before = ZSync.textOnlyOf(texts, [], {});
+      const after = ZSync.textOnlyOf(texts, [], { d1: 200 });
+      const older = ZSync.textOnlyOf(texts, [], { d1: 50 });
+      return { before:before.length, after:after.length, older:older.length, indexStill:!!texts.d1 };
+    })()`);
+    check('正文墓碑：新的墓碑不再列拉取，旧的墓碑压不住；索引与云端文件都不动',
+      txtDel.before === 1 && txtDel.after === 0 && txtDel.older === 1
+      && txtDel.indexStill === true, txtDel);
+
     console.log('');
   } catch (err) {
     check('跑完整个流程', false, { err: err.message, stack: String(err.stack || '').slice(0, 500) });

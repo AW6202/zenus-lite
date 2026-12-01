@@ -3628,6 +3628,9 @@ class CDP {
       const savedLast = settings.syncLast, savedAtt = settings.syncAttempt;
       const savedRE = settings.syncRecordsError, savedSE = settings.syncError;
       const savedTab = state.tab;
+      // 正文上传另测；这一条只测书记录收尾，别让它走真 GitHub
+      const savedSyncTexts = window.syncTexts;
+      window.syncTexts = async () => ({ uploaded: 0, tooBig: 0, errors: [] });
       settings.syncToken = 'smoke-fake-token';
       settings.devicesMigratedAt = Date.now();     // 跳过旧 devices/ 回填，专测收尾
       window.ghGet = async () => null;             // 没有别的文件要合并
@@ -3651,6 +3654,7 @@ class CDP {
       const b = { last:settings.syncLast, recErr:String(settings.syncRecordsError || '') };
       // 还原
       window.ZSync = savedZS; window.ghGet = savedGh; window.ghPut = savedPut;
+      window.syncTexts = savedSyncTexts;
       settings.syncToken = savedTok;
       if (savedMig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = savedMig;
       settings.syncLast = savedLast; settings.syncAttempt = savedAtt;
@@ -3704,6 +3708,8 @@ class CDP {
       const savedZS = window.ZSync, savedGh = window.ghGet, savedPut = window.ghPut;
       const savedTok = settings.syncToken, savedMig = settings.devicesMigratedAt;
       const savedST = window.setTimeout, savedCT = window.clearTimeout;
+      const savedSyncTexts = window.syncTexts;
+      window.syncTexts = async () => ({ uploaded: 0, tooBig: 0, errors: [] });  // 本条只测防抖补排
       const delays = [];
       let release; const gate = new Promise((r) => { release = r; });
       settings.syncToken = 'smoke-fake-token';
@@ -3727,6 +3733,7 @@ class CDP {
       const out = { applying, pendingDuring, noTimerWhileApplying,
                     pendingAfter: __syncPending, delays, timerSet: syncTimer === 999 };
       window.ZSync = savedZS; window.ghGet = savedGh; window.ghPut = savedPut;
+      window.syncTexts = savedSyncTexts;
       settings.syncToken = savedTok;
       if (savedMig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = savedMig;
       __syncPending = 0; syncTimer = null; syncFirstAt = 0;
@@ -3736,6 +3743,164 @@ class CDP {
       sgPending.applying === true && sgPending.pendingDuring > 0 && sgPending.noTimerWhileApplying === true
       && sgPending.pendingAfter === 0 && (sgPending.delays || []).indexOf(5000) >= 0
       && sgPending.timerSet === true, sgPending);
+
+    // ── 正文同步 §1：上传幂等 / 上限 / 往返 / 删除 / 失败可见（全用桩，不真连 GitHub）──
+    const ts = await probe('正文同步', `
+      const savedDriver = window.syncDriverFor, savedMatAll = window.matAll, savedZS = window.ZSync;
+      const savedGhGet = window.ghGet, savedGhPut = window.ghPut;
+      const savedTok = settings.syncToken, savedMig = settings.devicesMigratedAt;
+      const savedLast = settings.syncLast, savedRecErr = settings.syncRecordsError;
+      const savedTextsErr = settings.textsError, savedCO = JSON.stringify(loadJSON(LS.cloudOnly, []));
+      const savedMD = JSON.stringify(matDeleted), savedTexts = JSON.stringify(texts), savedTab = state.tab;
+      const realMatAll = window.matAll;
+      // 材料库删除（idbDelete 是学习库用的，别混）：直开材料库，绕开 matDelete 的墓碑
+      const delMatRaw = async (id) => {
+        const db = await idbOpen();
+        return new Promise((res, rej) => {
+          const tx = db.transaction(MAT_STORE, 'readwrite');
+          tx.objectStore(MAT_STORE).delete(id);
+          tx.oncomplete = () => res(true);
+          tx.onerror = () => rej(tx.error);
+        });
+      };
+      const stored = new Map(), calls = [];
+      const mkDriver = (fail) => ({
+        async get(p) { calls.push('get:' + p); return stored.get(p) || null; },
+        async put(p, text, sha) {
+          calls.push('put:' + p);
+          if (fail) throw new Error('模拟正文写入失败');
+          stored.set(p, { content: ZSync.b64encode(text), sha: 'sha' + calls.length });
+          return {};
+        },
+      });
+      window.syncDriverFor = () => mkDriver(false);
+      const testIds = new Set();
+      window.matAll = async () => (await realMatAll()).filter((m) => testIds.has(m.id));
+
+      // A) 上传幂等 + 改内容重发
+      const idA = 'smoke-texts-A|100', docA = cloudDocId(idA);
+      testIds.add(idA);
+      await matPut({ id:idA, name:'正文A.epub', kind:'epub', savedAt:1000,
+                     chapters:[{ title:'第1章', text:'内容一', html:'' }] });
+      delete texts[docA];
+      calls.length = 0;
+      const r1 = await syncTexts();
+      const pathA = ZSync.dirOf(currentPersonId()) + '/texts/' + ZSync.safeName(docA) + '.json';
+      const putN = () => calls.filter((c) => c.indexOf('put:') === 0).length;
+      const a1 = { uploaded:r1.uploaded, puts:putN(), pathOK:calls.indexOf('put:' + pathA) >= 0,
+                   idx:JSON.parse(JSON.stringify(texts[docA] || {})),
+                   content:stored.get(pathA) ? JSON.parse(ZSync.b64decode(stored.get(pathA).content)).chapters[0].text : '' };
+      calls.length = 0;
+      await syncTexts();
+      const a2 = { puts:calls.length };
+      await matPut({ id:idA, name:'正文A.epub', kind:'epub', savedAt:1000,
+                     chapters:[{ title:'第1章', text:'内容二改了', html:'' }] });
+      calls.length = 0;
+      await syncTexts();
+      const a3 = { puts:putN(),
+                   content:stored.get(pathA) ? JSON.parse(ZSync.b64decode(stored.get(pathA).content)).chapters[0].text : '' };
+
+      // B) 超限：只写 tooBig，不发 put，设置页看得见原因
+      const idBig = 'smoke-texts-big|1', docBig = cloudDocId(idBig);
+      testIds.add(idBig);
+      const big = 'x'.repeat(2 * 1024 * 1024 + 10);
+      await matPut({ id:idBig, name:'超长文.md', kind:'md', savedAt:2000,
+                     chapters:[{ title:'大', text:big, html:'' }] });
+      delete texts[docBig];
+      calls.length = 0;
+      await syncTexts();
+      state.tab = 'settings'; renderSettings();
+      const bEl = document.getElementById('textsSync');
+      const bigOut = { puts:putN(), tooBig:!!(texts[docBig] && texts[docBig].tooBig),
+                       err:String(settings.textsError || ''), tip:bEl ? bEl.textContent : '' };
+
+      // C) 拉取往返：模拟另一台（本机没有该文件，云端书库里有索引）
+      await delMatRaw(idA);                       // 不走 matDelete，避免写墓碑
+      saveJSON(LS.cloudOnly, ZSync.textOnlyOf(texts, (await realMatAll()).map((m) => m.id), matDeleted));
+      state.tab = 'shelf'; await renderShelfTab();
+      const btn = view.querySelector('[data-text-pull="' + docA + '"]');
+      const cBtn = !!btn && (view.textContent || '').indexOf('正文（无原文件）· epub') >= 0;
+      const okPull = await textPull(docA, btn);
+      const got = await matGet(idA);
+      const cOut = { btn:cBtn, ok:okPull, id:got && got.id, key:!!got && got.id === idA,
+                     chapters:!!got && !!got.chapters && got.chapters.length === 1
+                       && got.chapters[0].text === '内容二改了',
+                     stillListed:cloudOnlyList().some((x) => x.docId === docA),
+                     indexKept:!!texts[docA] };
+
+      // D) 删除：墓碑压住后不进云端书库，索引与云端文件都不动
+      await matDelete(idA);
+      saveJSON(LS.cloudOnly, ZSync.textOnlyOf(texts, [], matDeleted));
+      state.tab = 'shelf'; await renderShelfTab();
+      const dOut = { listed:cloudOnlyList().some((x) => x.docId === docA),
+                     btn:!!view.querySelector('[data-text-pull="' + docA + '"]'),
+                     indexKept:!!texts[docA], cloudFile:stored.has(pathA) };
+
+      // E) 失败可见：put 抛错 → textsError + 设置页红字，书记录不受影响
+      const idF = 'smoke-texts-fail|1', docF = cloudDocId(idF);
+      delete texts[docF];
+      window.syncDriverFor = () => mkDriver(true);
+      window.matAll = async () => [{ id:idF, name:'失败正文.md', kind:'md', savedAt:3000,
+                                     chapters:[{ title:'x', text:'y', html:'' }] }];
+      settings.syncToken = 'smoke-fake-token';
+      settings.devicesMigratedAt = Date.now();
+      window.ghGet = async () => null; window.ghPut = async () => ({});
+      window.ZSync = Object.create(savedZS);
+      window.ZSync.syncNow = async () => ({ state:{ records:{}, srs:{}, deletedCards:[] }, tombstones:[], devices:[] });
+      settings.textsError = ''; settings.syncRecordsError = ''; settings.syncLast = 222;
+      await syncNow({ quiet: true });
+      state.tab = 'settings'; renderSettings();
+      const eEl = document.getElementById('textsSync');
+      const eOut = { err:String(settings.textsError || ''), recErr:String(settings.syncRecordsError || ''),
+                     text:eEl ? eEl.textContent : '', color:eEl ? eEl.style.color : '' };
+
+      // F) 索引落 learner 快照：重启路径 loadLearnerMeta 能读回来（不占 LS 键）
+      const lsnap = { migratedAt:state.learner.migratedAt, counts:state.learner.counts,
+                      warn:state.learner.warn, overrides:state.learner.overrides, deleted:state.learner.deleted };
+      texts = { dSnap: { name:'快照正文', kind:'md', key:'ks', size:9, savedAt:5000 } };
+      await persistTextsIndex();
+      texts = {};
+      await loadLearnerMeta();
+      const fOut = { restored:JSON.parse(JSON.stringify(texts.dSnap || {})) };
+      state.learner.migratedAt = lsnap.migratedAt; state.learner.counts = lsnap.counts;
+      state.learner.warn = lsnap.warn; state.learner.overrides = lsnap.overrides;
+      state.learner.deleted = lsnap.deleted;
+
+      // 还原
+      window.syncDriverFor = savedDriver; window.matAll = savedMatAll; window.ZSync = savedZS;
+      window.ghGet = savedGhGet; window.ghPut = savedGhPut;
+      settings.syncToken = savedTok; settings.textsError = savedTextsErr;
+      settings.syncRecordsError = savedRecErr; settings.syncLast = savedLast;
+      if (savedMig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = savedMig;
+      texts = JSON.parse(savedTexts); matDeleted = JSON.parse(savedMD);
+      saveJSON(LS.cloudOnly, JSON.parse(savedCO));
+      try { await delMatRaw(idA); } catch {}
+      try { await delMatRaw(idBig); } catch {}
+      state.tab = savedTab;
+      return { a1, a2, a3, bigOut, cOut, dOut, eOut, fOut };
+    `);
+    const ta = ts.a1 || {}, ta2 = ts.a2 || {}, ta3 = ts.a3 || {};
+    const tb = ts.bigOut || {}, tc = ts.cOut || {}, td = ts.dOut || {};
+    const te = ts.eOut || {}, tf = ts.fOut || {};
+    check('正文 §1.2 上传幂等：同 savedAt/size 不重发、改内容后重发（旧码无上传路径）',
+      ta.uploaded === 1 && ta.puts === 1 && ta.pathOK === true && ta.content === '内容一'
+      && ta.idx.savedAt === 1000 && ta2.puts === 0 && ta3.puts === 1
+      && ta3.content === '内容二改了', ts);
+    check('正文 §1.2 上限：>2MB 只写 tooBig 不发 put，设置页看得见原因',
+      tb.puts === 0 && tb.tooBig === true && tb.err === ''
+      && /超限未上传/.test(tb.tip || ''), tb);
+    check('正文 §1.3 往返：B 点「拉取正文」→ 材料 id=key、chapters 一致、列表消失、索引保留',
+      tc.btn === true && tc.ok === true && tc.id === 'smoke-texts-A|100'
+      && tc.key === true && tc.chapters === true && tc.stillListed === false
+      && tc.indexKept === true, tc);
+    check('正文 §1.4 删除：墓碑压住后云端书库不再显示，索引与云端文件都不删',
+      td.listed === false && td.btn === false && td.indexKept === true
+      && td.cloudFile === true, td);
+    check('正文 §1.2 失败可见：put 抛错只写 textsError 且设置页红字，书记录不受影响',
+      /模拟正文写入失败/.test(te.err || '') && te.recErr === ''
+      && /正文同步失败/.test(te.text || '') && /b00020|rgb\(176/.test(te.color || ''), te);
+    check('正文 §1.1 索引落 learner 快照：重启后不靠同步也读得回（不占 LS 键）',
+      tf.restored.savedAt === 5000 && tf.restored.key === 'ks' && tf.restored.name === '快照正文', tf);
 
     // 收尾：别把页面留在阅读器/对话框上（后续只有静态检查了，但保持干净）
     await cdp.eval(`
