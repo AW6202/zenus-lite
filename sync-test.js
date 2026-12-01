@@ -133,7 +133,7 @@ const FIXTURE = `
     await cdp.page(base + '/__synctest.html');
 
     const ready = await cdp.eval('return { has: typeof ZSync === "object", schema: ZSync && ZSync.SCHEMA };');
-    check('ZSync 已加载', ready.has && ready.schema === 3, ready);
+    check('ZSync 已加载（schema 4：墓碑字段入 learner）', ready.has && ready.schema === 4, ready);
 
     // ── 1. 路径：一人一仓 / 老布局兜底 ──
     const paths = await cdp.eval('return { withPerson: ZSync.pathOf("alice", "dev-a1"), noPerson: ZSync.pathOf("", "dev-a1"), dirty: ZSync.pathOf("a/b c", "d 1") };');
@@ -432,9 +432,9 @@ const FIXTURE = `
     check('卡片/生词/进度到另一台设备：卡片 1 张、覆盖 1 条、生词 2 个、进度 reps=2',
       learner1.cards.join(',') === 'c1' && learner1.ov.join(',') === 'pack-1'
       && learner1.known === 'alpha,beta' && learner1.prog === 2 && learner1.log === 1, learner1);
-    check('单一写者：同一个文件里同时有 records 和 learner，没有顶层 progress（schema 3）',
+    check('单一写者：同一个文件里同时有 records 和 learner，没有顶层 progress（schema 4）',
       learner1.hasRecords && learner1.hasLearner && learner1.topLevelProgress === false
-      && learner1.schema === 3, learner1);
+      && learner1.schema === 4, learner1);
 
     // ── 14. 合并规则：卡片新者胜、生词再新者胜、墓碑单调 ──
     const learner2 = await evalT(cdp, FIXTURE + `
@@ -482,6 +482,103 @@ const FIXTURE = `
     `);
     check('v2 老文件的顶层 progress/known/userCards 折进 learner（升级不丢数据）',
       legacy.known === 'oldword' && legacy.prog === true && legacy.card === 'oldc', legacy);
+
+    // ── 16.（§2.1）生词删除跨设备：A 标记 → B 可见 → A 取消 → B 消失 → A 再标记 → B 又可见 ──
+    // 旧代码必挂：known 只按 ts 取新者胜，A 删掉本机 known 后，B 的旧 known 会被并回去复活。
+    const knownTomb = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const mkL = (kn, kd) => ({ progress:{}, log:[], known:kn, userCards:[], overrides:[], deleted:[],
+                                knownDeleted: kd || {}, matDeleted:{} });
+      await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-a', records:{},
+                            learner:mkL({ alpha:{ at:100, why:'manual' } }), now:100 });
+      const rb1 = await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-b', records:{}, learner:mkL({}), now:200 });
+      const seen1 = Object.keys(rb1.state.learner.known || {}).join(',');
+      // A 取消标记：写墓碑（ts=300），known 里已经没有 alpha
+      await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-a', records:{},
+                            learner:mkL({}, { alpha:300 }), now:300 });
+      const rb2 = await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-b', records:{},
+                                        learner:rb1.state.learner, now:400 });
+      const seen2 = Object.keys(rb2.state.learner.known || {}).join(',');
+      const tomb2 = (rb2.state.learner.knownDeleted || {}).alpha;
+      // A 重新标记（at=500 > 墓碑 300）→ 墓碑被冲掉，B 又看到
+      await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-a', records:{},
+                            learner:mkL({ alpha:{ at:500, why:'manual' } }), now:500 });
+      const rb3 = await ZSync.syncNow({ driver:t, person:'p-kd', device:'dev-b', records:{},
+                                        learner:rb2.state.learner, now:600 });
+      return { seen1, seen2, seen3:Object.keys(rb3.state.learner.known || {}).join(','),
+               tomb2, tomb3:(rb3.state.learner.knownDeleted || {}).alpha };
+    `);
+    check('生词删除跨设备：A 标记 B 可见、A 取消 B 消失、A 再标记 B 又可见（旧码必挂：旧 known 复活）',
+      knownTomb.seen1 === 'alpha' && knownTomb.seen2 === '' && knownTomb.seen3 === 'alpha'
+      && knownTomb.tomb2 === 300 && !knownTomb.tomb3, knownTomb);
+
+    // ── 17.（§2.1）合并边界：墓碑比旧「活」数据新就不能复活；更晚的重新标记能复活 ──
+    const kdEdge = await cdp.eval(`return (() => {
+      const older = ZSync.mergeLearner(
+        { known:{ alpha:{ at:100 } }, knownDeleted:{ alpha:300 } },
+        { known:{ alpha:{ at:100 } } });       // v3 风格：没墓碑字段
+      const newer = ZSync.mergeLearner(
+        { known:{ alpha:{ at:500 } } },
+        { known:{}, knownDeleted:{ alpha:300 } });
+      return { revived:!!older.known.alpha, tomb:older.knownDeleted.alpha,
+               revived2:!!newer.known.alpha, tomb2:newer.knownDeleted.alpha };
+    })();`);
+    check('墓碑边界：旧活数据不复活（v3 无字段当空）；更晚的重新标记冲掉墓碑',
+      kdEdge.revived === false && kdEdge.tomb === 300 && kdEdge.revived2 === true && !kdEdge.tomb2, kdEdge);
+
+    // ── 18.（§2.2）材料删除跨设备：A 有记录 → B 云端书库有 → A 删 → B 摘掉、不复活 ──
+    // 旧代码必挂：没有 matDeleted，B 的 cloudOnly/记录层会一直把云端那条推回来。
+    const matTomb = await evalT(cdp, FIXTURE + `
+      const t = mkTransport();
+      const rec = ZSync.recordOf({
+        doc:{ docId:'doc-m1', key:'m1', name:'书.pdf', updatedAt:100 },
+        archive:null, position:null, device:'dev-a',
+        cloud:{ path:'books/p/doc-m1.pdf', name:'doc-m1.pdf', origName:'书.pdf', size:12, uploadedAt:100, docId:'doc-m1' } });
+      await ZSync.syncNow({ driver:t, person:'p-mat', device:'dev-a', records:{'doc-m1':rec}, learner:{}, now:100 });
+      const rb1 = await ZSync.syncNow({ driver:t, person:'p-mat', device:'dev-b', records:{}, learner:{}, now:200 });
+      const before = ZSync.cloudOnlyOf(rb1.state.records, [], {}).map((x) => x.docId).join(',');
+      // A 删材料：不再生成记录，写墓碑 ts=300；B 的文件里那条还在，靠墓碑裁决不进清单
+      await ZSync.syncNow({ driver:t, person:'p-mat', device:'dev-a', records:{},
+                            learner:{ matDeleted:{'doc-m1':300} }, now:300 });
+      const rb2 = await ZSync.syncNow({ driver:t, person:'p-mat', device:'dev-b', records:{},
+                                        learner:rb1.state.learner, now:400 });
+      const after = ZSync.cloudOnlyOf(rb2.state.records, [], rb2.state.learner.matDeleted)
+                      .map((x) => x.docId).join(',');
+      return { before, after, tomb:(rb2.state.learner.matDeleted || {})['doc-m1'],
+               stillInRecords:!!rb2.state.records['doc-m1'],
+               newerRecordWins:ZSync.matTombNewer({'doc-m1':300},'doc-m1',400) };
+    `);
+    check('材料删除跨设备：B 云端书库有 → A 删后摘掉、不复活；不删对端字节/云端文件',
+      matTomb.before === 'doc-m1' && matTomb.after === '' && matTomb.tomb === 300
+      && matTomb.stillInRecords === true && matTomb.newerRecordWins === false, matTomb);
+
+    // ── 19.（§3）singleFlight：并发只跑一次、同一结果、结束后可再跑 ──
+    const flight = await evalT(cdp, `
+      let runs = 0; let release; const gate = new Promise((r) => { release = r; });
+      const f = ZSync.singleFlight(async () => { runs++; await gate; return runs; });
+      const p1 = f(), p2 = f(), p3 = f();
+      const samePromise = (p1 === p2 && p2 === p3);
+      release();
+      const vals = await Promise.all([p1, p2, p3]);
+      const afterFirst = runs;
+      const v4 = await f();
+      return { samePromise, vals, afterFirst, v4, runs };
+    `);
+    check('singleFlight：并发 3 次只跑 1 轮、拿到同一结果，结束后可再跑',
+      flight.samePromise === true && flight.vals.join(',') === '1,1,1'
+      && flight.afterFirst === 1 && flight.v4 === 2 && flight.runs === 2, flight);
+
+    // ── 20.（§3）debounceDelay：60s 防抖；接近 3 分钟截到剩余窗口；到上限立即跑 ──
+    const deb = await cdp.eval(`return {
+      d0: ZSync.debounceDelay(1000, 1000, { wait:60000, maxWait:180000 }),
+      d59: ZSync.debounceDelay(1000, 1000+59000, { wait:60000, maxWait:180000 }),
+      d179: ZSync.debounceDelay(1000, 1000+179000, { wait:60000, maxWait:180000 }),
+      d180: ZSync.debounceDelay(1000, 1000+180000, { wait:60000, maxWait:180000 }),
+      def: ZSync.debounceDelay(0, 100, {}),
+    };`);
+    check('debounceDelay：平时 60s、179s 处截到剩余 1s、到 180s 立即跑（3 分钟上限）',
+      deb.d0 === 60000 && deb.d59 === 60000 && deb.d179 === 1000 && deb.d180 === 0
+      && deb.def === 60000, deb);
 
     console.log('');
   } catch (err) {

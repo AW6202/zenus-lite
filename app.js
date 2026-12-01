@@ -12,7 +12,7 @@ const BUILD = '2026-12-01.3';
 // 按人分区的键：读 LS.xxx 时自动拼 #<当前人 id>。设备级键（settings/sources/schema）不加后缀。
 // ghcache 的键在 sync.js 内部硬编码，天然设备级。
 const PERSON_LS_KEYS = ['progress', 'log', 'known', 'userCards', 'readpos', 'kpoints', 'cardIndex',
-  'inbox', 'inboxDone', 'gen', 'chat', 'cloudOnly'];
+  'inbox', 'inboxDone', 'gen', 'chat', 'cloudOnly', 'knownDeleted', 'matDeleted'];
 
 // 当前人 id。ensurePeople()（下方）在内存变量加载前跑一次，之后由 switchPerson() 改。
 // 兜底 'p-main'：保证在任何时序下 LS/库名都有合法后缀，绝不出现裸键。
@@ -96,6 +96,8 @@ const LS_BASE_OF = {
   settings: 'zenus.settings.v1',
   chat: 'zenus.chat.v1',
   known: 'zenus.known.v1',
+  knownDeleted: 'zenus.knowndeleted.v1',   // §2.1 已掌握删除墓碑 { word: ts }（按人）
+  matDeleted: 'zenus.matdeleted.v1',       // §2.2 材料删除墓碑 { recordId: ts }（按人）
   userCards: 'zenus.usercards.v1',
   readpos: 'zenus.readpos.v1',
   kpoints: 'zenus.kpoints.v1',
@@ -141,8 +143,10 @@ const DEFAULT_SETTINGS = {
   syncDevice: '',
   syncPerson: '',
   syncDriver: 'github',   // P1（2026-11-30）：同步通道只读提示；OneDrive 未实现，不给切换
-  syncLast: 0,        // 上次成功同步的时间戳（0 = 从未成功）；设置页按它标「已 N 天没同步」
-  syncError: '',      // 上次失败原因（成功即清空）
+  syncLast: 0,        // 上次「整轮无 rec.error」的成功时间戳（0 = 从未成功）；设置页按它标「已 N 天没同步」
+  syncAttempt: 0,     // §1：每次跑完都更新（不论成败）——回前台 5 分钟门控用这个，失败后还能重试
+  syncError: '',      // 整轮失败原因（成功即清空）；既有行为不动
+  syncRecordsError: '', // §1：书记录同步失败原因（rec.error；成功即清空）
   searchKey: '',
   visionBase: 'https://api.siliconflow.cn/v1',
   visionModel: 'Qwen/Qwen3-VL-8B-Instruct',
@@ -885,6 +889,8 @@ async function switchPerson(id) {
     saveJSON(LS.progress, progress);
     saveReviewLog();
     saveJSON(LS.known, known);
+    saveJSON(LS.knownDeleted, knownDeleted);
+    saveJSON(LS.matDeleted, matDeleted);
     saveJSON(LS.userCards, userCards);
     saveJSON(LS.inboxDone, inboxDone);
     saveJSON(LS.readpos, readPositions);
@@ -904,6 +910,8 @@ async function switchPerson(id) {
   // 4) 内存变量换成新人那套（LS Proxy 按新 id 取键）
   progress = loadJSON(LS.progress, {});
   known = loadJSON(LS.known, {});
+  knownDeleted = loadJSON(LS.knownDeleted, {});
+  matDeleted = loadJSON(LS.matDeleted, {});
   userCards = loadJSON(LS.userCards, []);
   reviewLog = loadJSON(LS.log, []);
   state.inbox = loadJSON(LS.inbox, []);
@@ -1133,6 +1141,10 @@ async function persistLearnerSnapshot() {
 
 let progress = loadJSON(LS.progress, {});
 let known = loadJSON(LS.known, {});   // 已掌握词表：下次抓生词时跳过
+// §2 删除墓碑账：{ key: ts }。只记本机删过的，合并在 sync.js 里按 ts 取最大。
+// 与 known 一样按人分区（LS Proxy），切人时必须一起换，否则 A 的墓碑会压掉 B 的词。
+let knownDeleted = loadJSON(LS.knownDeleted, {});
+let matDeleted = loadJSON(LS.matDeleted, {});
 let userCards = loadJSON(LS.userCards, []);  // 阅读时自己存的卡
 let reviewLog = loadJSON(LS.log, []);
 let settings = { ...DEFAULT_SETTINGS, ...loadJSON(LS.settings, {}) };
@@ -1270,11 +1282,34 @@ async function matAll() {
 }
 
 async function matDelete(id) {
+  // §2.2（2026-12-01）：墓碑按**记录 id**（docId）记，不是材料 id（名字|大小）。
+  // 先读出材料算 docId，删库成功后才落墓碑、清队列项 —— 别把「删失败」记成墓碑。
+  let docId = '';
+  try {
+    const m = await matGet(id);
+    if (m) docId = (m.cloud && m.cloud.docId) || cloudDocId(m.id);
+  } catch { /* 读不到材料也要让它从本机删掉，墓碑用 id 兜底 */ }
+  if (!docId) docId = cloudDocId(id);
   const db = await idbOpen();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(MAT_STORE, 'readwrite');
     tx.objectStore(MAT_STORE).delete(id);
-    tx.oncomplete = () => resolve(true);
+    tx.oncomplete = async () => {
+      const ts = Date.now();
+      if (!matDeleted[docId] || ts > Number(matDeleted[docId])) matDeleted[docId] = ts;
+      try { saveJSON(LS.matDeleted, matDeleted); } catch { /* ignore */ }
+      // 队列项按材料 id 存；清掉它，别让删掉的书下次又被上传/拉回来。
+      try { await cloudqDel(id); } catch { /* 清不掉不拖累删除 */ }
+      // 云端书库清单里若有这一条也按墓碑摘掉（不删云端文件，只不让它在列表里复活）。
+      try {
+        const only = loadJSON(LS.cloudOnly, []);
+        const kept = (Array.isArray(only) ? only : []).filter((x) =>
+          !x || (x.docId !== docId && x.key !== id));
+        if (kept.length !== only.length) saveJSON(LS.cloudOnly, kept);
+      } catch { /* ignore */ }
+      scheduleSync();     // 墓碑要传出去，否则另一台把云端清单又推回来
+      resolve(true);
+    };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -1679,8 +1714,15 @@ function isKnownCard(card) { return !!(card && card.front && isKnown(card.front)
 function markKnown(w, why) {
   const k = normWord(w);
   if (!k) return;
-  known[k] = { at: Date.now(), why: why || 'manual' };
+  const at = Date.now();
+  known[k] = { at, why: why || 'manual' };
   saveJSON(LS.known, known);
+  // §2.1：更晚的重新标记把墓碑冲掉 —— 否则合并时墓碑 >= known.ts 会立刻把它删回去。
+  // ts 相等不冲（单调：删除优先），必须严格 >。
+  if (Number(knownDeleted[k]) && at > Number(knownDeleted[k])) {
+    delete knownDeleted[k];
+    saveJSON(LS.knownDeleted, knownDeleted);
+  }
   scheduleSync();                       // 生词也要跨设备（2026-12-01）
 }
 
@@ -1691,7 +1733,15 @@ function knownIsManual(w) {
 }
 function unmarkKnown(w) {
   const k = normWord(w);
-  if (known[k]) { delete known[k]; saveJSON(LS.known, known); scheduleSync(); }
+  if (k) {
+    // §2.1：先记墓碑再删 known。旧代码只删本机，另一台旧 known 合并时把它复活。
+    // 无论本机有没有这条 known 都记墓碑（对端可能推过来了），并且一定要排同步。
+    const ts = Date.now();
+    if (!knownDeleted[k] || ts > Number(knownDeleted[k])) knownDeleted[k] = ts;
+    saveJSON(LS.knownDeleted, knownDeleted);
+    if (known[k]) { delete known[k]; saveJSON(LS.known, known); }
+    scheduleSync();
+  }
   // 原生 learner 表里的 known:<word> 也要一起清，否则生词雷达永远不再推这个词。
   // 浏览器里 nativePort() 为空 → coreCall 直接 no-op（见 coreCall）。
   if (k) coreCall('learner.unmarkKnown', { word: w }, 3000).catch(() => {});
@@ -3396,7 +3446,12 @@ async function refreshCloudQueueHint() {
 // ── 云端书库（记录里有 cloud、本机材料库没有的）──────────────
 function cloudOnlyList() {
   const raw = loadJSON(LS.cloudOnly, []);
-  return Array.isArray(raw) ? raw.filter((x) => x && x.docId && x.path) : [];
+  // §2.2：清单里哪怕还留着墓碑 id，读的时候也按墓碑 ts 摘掉（不删云端文件）。
+  return Array.isArray(raw) ? raw.filter((x) => {
+    if (!x || !x.docId || !x.path) return false;
+    const t = Number(matDeleted[x.docId]) || 0;
+    return !(t > 0 && t > (Number(x.uploadedAt) || 0));
+  }) : [];
 }
 
 function cloudKindOf(name) {
@@ -3697,11 +3752,16 @@ function renderSettings() {
     const stale = !last || ageD > 7;
     const when = last ? fmtWhen(last) : '从未成功同步';
     const ageTxt = !last ? '' : (ageD <= 0 ? '（今天）' : '（' + ageD + ' 天前）');
-    el.style.color = stale ? '#b00020' : '';
+    // §1：书记录失败必须看得见 —— 整行红字 + 原因，不只靠一闪而过的 toast。
+    // syncError（整轮失败）既有行为不动，两者可同时在。
+    const recErr = String(settings.syncRecordsError || '');
+    const red = stale || !!recErr;
+    el.style.color = red ? '#b00020' : '';
     el.textContent = '上次同步：' + when + ageTxt
       + '；本机卡 ' + userCards.length + ' 张 · 生词 ' + Object.keys(known).length + ' 个'
       + (stale ? ' —— 数据只在这台设备，换机或清缓存会丢' : '')
-      + (settings.syncError ? '；上次失败：' + settings.syncError : '');
+      + (settings.syncError ? '；上次失败：' + settings.syncError : '')
+      + (recErr ? '；书记录同步失败：' + recErr : '');
   })();
   showBundleInfo();
   showLearnerStatus();
@@ -4511,6 +4571,8 @@ async function localState() {
     progress,
     log: await idbLegacyLog(),
     known,
+    knownDeleted,
+    matDeleted,
     userCards,
     overrides: state.learner && state.learner.ready ? Object.values(state.learner.overrides || {}) : [],
     deleted: state.learner && state.learner.ready ? [...state.learner.deleted] : [],
@@ -4539,6 +4601,24 @@ async function mergeState(remote) {
     const kt = Number(known[k] && (known[k].ts || known[k].at)) || 0;
     if (!known[k] || vt > kt) { known[k] = v; changed++; }
   }
+  // §2.1 生词删除墓碑（单调）：ts 取最大；墓碑 >= known.ts → 从 known 里删掉；
+  // known.ts > 墓碑（明确更晚的重新标记）→ 丢墓碑。放在 known 合并之后，顺序有意义。
+  for (const [w, ts] of Object.entries(remote.knownDeleted || {})) {
+    const t = Number(ts) || 0;
+    if (!knownDeleted[w] || t > Number(knownDeleted[w])) { knownDeleted[w] = t; changed++; }
+  }
+  for (const [w, ts] of Object.entries(knownDeleted)) {
+    const t = Number(ts) || 0;
+    const cur = known[w];
+    const kt = Number(cur && (cur.ts || cur.at)) || 0;
+    if (cur && kt > t) { delete knownDeleted[w]; changed++; }   // 重新标记胜
+    else if (cur) { delete known[w]; changed++; }                // 删除胜，别复活
+  }
+  // §2.2 材料删除墓碑：ts 取最大，旧文件空字段冲不掉本机墓碑。
+  for (const [id, ts] of Object.entries(remote.matDeleted || {})) {
+    const t = Number(ts) || 0;
+    if (!matDeleted[id] || t > Number(matDeleted[id])) { matDeleted[id] = t; changed++; }
+  }
   // 自己存的卡：交给 upsertCard 统一去重 + 字段合并（同词不同 id 会把进度并过来）
   for (const c of remote.userCards || []) {
     if (!c || !c.front) continue;
@@ -4564,6 +4644,8 @@ async function mergeState(remote) {
     saveJSON(LS.progress, progress);
     saveReviewLog();
     saveJSON(LS.known, known);
+    saveJSON(LS.knownDeleted, knownDeleted);
+    saveJSON(LS.matDeleted, matDeleted);
     saveJSON(LS.userCards, userCards);
     if (state.learner && state.learner.ready) persistLearnerSnapshot().catch(() => {});
     renderHeader();
@@ -4611,12 +4693,14 @@ async function showBundleInfo() {
   } catch { /* 老包没有这个命令 */ }
 }
 
-async function syncNow(opts) {
+async function syncNowImpl(opts) {
   const quiet = opts && opts.quiet;
   if (!settings.syncToken) {
     if (!quiet) toast('先在设置里填 GitHub token');
     return null;
   }
+  // §3：进一轮就把上一轮的防抖窗口清掉；pending 例外在 finally 里单独补排。
+  clearTimeout(syncTimer); syncTimer = null; syncFirstAt = 0;
   syncApplying = true;
   try {
     if (!quiet) toast('同步中…');
@@ -4672,13 +4756,17 @@ async function syncNow(opts) {
     if (window.ZSync && window.ZConv) {
       try { rec = await syncRecords(); } catch (err) { rec = { error: err.message }; }
     }
-    settings.syncLast = Date.now();
-    settings.syncError = '';
+    // §1（2026-12-01）：syncLast 收回注释本意 —— 只在整轮无 rec.error 时更新。
+    // 旧代码无条件写它，quiet 自动同步不弹 toast，用户看到「刚刚同步」其实书记录没上去。
+    const recErr = rec && rec.error ? String(rec.error) : '';
+    if (!recErr) settings.syncLast = Date.now();
+    settings.syncRecordsError = recErr;     // 有就写、成功就清空
+    settings.syncError = '';                // 整轮失败的既有行为不动
     try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
     if (!quiet) {
       toast('同步完成：合并 ' + files + ' 台设备，复习更新 ' + pulled + ' 条'
-        + (rec && !rec.error ? '，书 ' + rec.books + ' 本（墓碑 ' + rec.tombstones + '）' : '')
-        + (rec && rec.error ? '；书记录同步失败：' + rec.error : ''));
+        + (!recErr ? '，书 ' + rec.books + ' 本（墓碑 ' + rec.tombstones + '）' : '')
+        + (recErr ? '；书记录同步失败：' + recErr : ''));
     }
     return pulled;
   } catch (err) {
@@ -4687,8 +4775,37 @@ async function syncNow(opts) {
     if (!quiet) toast('同步失败：' + err.message);
     return null;
   } finally {
+    // §1：每次跑完都记「尝试时间」，不论成败。回前台门控改看它，失败后 5 分钟内还能重试。
+    settings.syncAttempt = Date.now();
+    try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
     syncApplying = false;
+    // §3：applying 期间落下的写请求不能丢 —— 应用完远端 5 秒后补排一次。
+    if (__syncPending) {
+      const first = __syncPending;
+      __syncPending = 0;
+      syncFirstAt = first;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => { syncTimer = null; scheduleSync(); }, 5000);
+    }
   }
+}
+
+// §3（2026-12-01）：启动 / 回前台 / 手动按钮可能同时进 syncNow —— 单飞，
+// 并发调用复用同一轮（同一个 Promise），别再靠 sha 兜底吃 409。
+// 直接用 ZSync.singleFlight；sync.js 没加载时留个等价兜底，不让页面整体崩。
+const syncNow = (window.ZSync && typeof window.ZSync.singleFlight === 'function')
+  ? window.ZSync.singleFlight(syncNowImpl)
+  : singleFlightFallback(syncNowImpl);
+function singleFlightFallback(fn) {
+  let cur = null;
+  return function (...args) {
+    if (cur) return cur;
+    const p = Promise.resolve().then(() => fn.apply(this, args));
+    cur = p;
+    const clr = () => { if (cur === p) cur = null; };
+    p.then(clr, clr);
+    return p;
+  };
 }
 
 // driver 抽象（P1 2026-11-30）：sync.js 里 githubDriver() = 原 ghTransport；
@@ -4703,7 +4820,10 @@ function syncDriverFor() {
 async function syncRecords() {
   const docs = await ZConv.docAll();
   const records = {};
+  // §2.2：墓碑只在 ts 严格新于记录的 updatedAt 时有效（更晚的重新上传能复活）。
+  const tombNewer = (docId, updatedAt) => ZSync.matTombNewer(matDeleted, docId, updatedAt);
   for (const d of docs) {
+    if (tombNewer(d.docId, d.updatedAt)) continue;
     const arc = await ZConv.arcCurrent(d.docId);
     const key = d.key || d.docId;
     records[d.docId] = ZSync.recordOf({ doc: d, archive: arc, position: readPositions[key], device: deviceId() });
@@ -4715,6 +4835,8 @@ async function syncRecords() {
   for (const m of mats) {
     if (!matHasBytes(m)) continue;
     const docId = (m.cloud && m.cloud.docId) || cloudDocId(m.id);
+    const updatedAt = (m.cloud && m.cloud.uploadedAt) || m.savedAt || 0;
+    if (tombNewer(docId, updatedAt)) continue;   // §2.2：删过的材料不再生成记录（不复活）
     records[docId] = ZSync.recordOf({
       doc: {
         docId, key: m.id, name: m.name || '', kind: m.kind || '',
@@ -4786,24 +4908,10 @@ async function syncRecords() {
   if (moved) saveJSON(LS.readpos, readPositions);
   // 云端书库 = 记录里 cloud 有、本机材料库没有的（P1-6）。存本地清单，材料页直接渲染，
   // 不为了列表再连一次网；下载完就从清单里摘掉。
-  const localIds = new Set(mats.map((m) => m.id));
-  const cloudOnly = [];
-  for (const [docId, rec] of Object.entries(r.state.records || {})) {
-    if (!rec || rec.deleted || !rec.cloud || !rec.cloud.path) continue;
-    if (localIds.has(rec.key) || localIds.has(docId)) continue;
-    cloudOnly.push({
-      docId,
-      key: rec.key || '',
-      name: rec.cloud.origName || rec.name || '',
-      fileName: rec.cloud.name || '',
-      kind: (rec.cloud && rec.cloud.kind) || rec.kind || '',   // cloud 里的 kind 受 pickCloud 保护，顶层 kind 会被记录 LWW 冲掉
-      size: Number(rec.cloud.size) || 0,
-      md5: rec.cloud.md5 || '',
-      path: rec.cloud.path,
-      uploadedAt: Number(rec.cloud.uploadedAt) || 0,
-    });
-  }
-  cloudOnly.sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+  // §2.2：墓碑 id 不进云端书库；墓碑 ts 比云端记录的 updatedAt 新才算有效。
+  // 用 sync.js 的纯函数，合并在 sync-test 里按两台设备交替验证。
+  // 注意别实现成「删云端文件」——这里只从本机清单里摘掉，字节和云端原件都不动。
+  const cloudOnly = ZSync.cloudOnlyOf(r.state.records, mats.map((m) => m.id), matDeleted);
   saveJSON(LS.cloudOnly, cloudOnly);
   // 远端 srs 落回本机：updatedAt 新者胜；卡被墓碑删掉时同删 srs。
   if (state.learner && state.learner.ready && r.state && r.state.srs) {
@@ -4836,11 +4944,29 @@ async function syncRecords() {
 }
 
 let syncTimer = null;
-let syncApplying = false;      // 正在把远端数据落回本机：此时不许再排一次同步（否则会推拉互踢）
+let syncApplying = false;      // 正在把远端数据落回本机：此时不直接排（否则会推拉互踢），改成记 pending
+let __syncPending = 0;         // §3：applying 期间写请求的时间戳（第一次那个）；应用完补排
+let syncFirstAt = 0;           // §3：当前防抖窗口的起点
+const SYNC_WAIT_MS = 60000;
+const SYNC_MAX_WAIT_MS = 180000;
 function scheduleSync() {
-  if (!settings.syncToken || syncApplying) return;
+  if (!settings.syncToken) return;
+  if (syncApplying) {
+    // §3：不丢排 —— 只记第一次 pending 时刻，syncNow finally 里应用完 5s 补排。
+    if (!__syncPending) __syncPending = Date.now();
+    return;
+  }
+  const now = Date.now();
+  if (!syncFirstAt) syncFirstAt = now;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => syncNow({ quiet: true }), 60000);
+  const delay = (window.ZSync && typeof window.ZSync.debounceDelay === 'function')
+    ? window.ZSync.debounceDelay(syncFirstAt, now, { wait: SYNC_WAIT_MS, maxWait: SYNC_MAX_WAIT_MS })
+    : (now - syncFirstAt >= SYNC_MAX_WAIT_MS ? 0 : SYNC_WAIT_MS);
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    syncFirstAt = 0;
+    syncNow({ quiet: true });
+  }, delay);
 }
 
 
@@ -11135,11 +11261,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // 跨设备同步 · 回前台拉一次（2026-12-01）：电脑上常是「开着一个标签页放一天」，
-// 只靠启动时同步会一直看旧数据。5 分钟内同步过就不重复打 GitHub。
+// 只靠启动时同步会一直看旧数据。5 分钟内**尝试过**就不重复打 GitHub ——
+// §1：门控看 syncAttempt 而不是 syncLast；后者失败时不更新，这里就会被失败卡住不重试。
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   if (!settings.syncToken) return;
-  if (Date.now() - (Number(settings.syncLast) || 0) < 5 * 60000) return;
+  if (Date.now() - (Number(settings.syncAttempt) || 0) < 5 * 60000) return;
   syncNow({ quiet: true });
 });
 

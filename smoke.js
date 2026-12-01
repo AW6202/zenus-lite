@@ -3621,6 +3621,122 @@ class CDP {
       /新增 3 \/ 合并 2 \/ 跳过 1/.test(importDlg.title || '')
         && importDlg.cancel === 0 && importDlg.ok === 1, importDlg);
 
+    // ── 同步护栏 §1：书记录同步失败必须可见（旧代码无条件刷 syncLast，错误无处显示）──
+    const sgFail = await probe('同步护栏 §1 失败可见', `
+      const savedZS = window.ZSync, savedGh = window.ghGet, savedPut = window.ghPut;
+      const savedTok = settings.syncToken, savedMig = settings.devicesMigratedAt;
+      const savedLast = settings.syncLast, savedAtt = settings.syncAttempt;
+      const savedRE = settings.syncRecordsError, savedSE = settings.syncError;
+      const savedTab = state.tab;
+      settings.syncToken = 'smoke-fake-token';
+      settings.devicesMigratedAt = Date.now();     // 跳过旧 devices/ 回填，专测收尾
+      window.ghGet = async () => null;             // 没有别的文件要合并
+      window.ghPut = async () => ({});
+      window.ZSync = Object.create(savedZS);
+      // A) 书记录层抛错 → rec.error
+      window.ZSync.syncNow = async () => { throw new Error('模拟书记录写入失败'); };
+      settings.syncLast = 111; settings.syncAttempt = 0;
+      settings.syncRecordsError = ''; settings.syncError = '';
+      await syncNow({ quiet: true });
+      const a = { last:settings.syncLast, attempt:settings.syncAttempt,
+                  recErr:String(settings.syncRecordsError || ''), err:String(settings.syncError || '') };
+      state.tab = 'settings'; renderSettings();
+      const el = document.getElementById('syncAge');
+      a.text = el ? el.textContent : '';
+      a.color = el ? el.style.color : '';
+      // B) 整轮成功 → 错误清空、syncLast 刷新
+      window.ZSync.syncNow = async () => ({ state:{records:{},srs:{},deletedCards:[]}, tombstones:[], devices:[] });
+      settings.syncLast = 111;
+      await syncNow({ quiet: true });
+      const b = { last:settings.syncLast, recErr:String(settings.syncRecordsError || '') };
+      // 还原
+      window.ZSync = savedZS; window.ghGet = savedGh; window.ghPut = savedPut;
+      settings.syncToken = savedTok;
+      if (savedMig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = savedMig;
+      settings.syncLast = savedLast; settings.syncAttempt = savedAtt;
+      settings.syncRecordsError = savedRE; settings.syncError = savedSE;
+      state.tab = savedTab;
+      return { a, b };
+    `);
+    check('同步护栏 §1：rec.error 后 syncLast 不变、syncAttempt 更新、设置页红字给原因；成功清空',
+      sgFail.a.last === 111 && sgFail.a.attempt > 0 && /模拟书记录写入失败/.test(sgFail.a.recErr)
+      && /书记录同步失败/.test(sgFail.a.text || '') && /b00020|rgb\(176/.test(sgFail.a.color || '')
+      && sgFail.b.last > 111 && sgFail.b.recErr === '', sgFail);
+
+    // ── 同步护栏 §2：本机 unmarkKnown / matDelete 写墓碑、清队列（旧代码只删本机）──
+    const sgTomb = await probe('同步护栏 §2 墓碑落本机', `
+      const savedK = JSON.stringify(known), savedKD = JSON.stringify(knownDeleted);
+      const savedMD = JSON.stringify(matDeleted), savedTok = settings.syncToken;
+      settings.syncToken = '';                    // 别让 scheduleSync 真排同步
+      const w = 'smoke-tomb-word';
+      known[w] = { at: Date.now() - 1000 }; delete knownDeleted[w];
+      unmarkKnown(w);
+      const unmark = { gone:!known[w], tomb:Number(knownDeleted[w]) || 0 };
+      // 同一毫秒里 at === 墓碑 ts，按口径（严格 >）不算复活；把墓碑拨早 5s 模拟真实「更晚的重新标记」
+      knownDeleted[w] = Date.now() - 5000;
+      markKnown(w, 'manual');                     // at > 墓碑 ts → 冲掉墓碑
+      const remark = { back:!!known[w], tombCleared:!knownDeleted[w] };
+      // 材料：造一条带 cloud 的材料，matDelete 应按 docId 写墓碑 + 清队列项
+      const mid = 'smoke-tomb-mat.pdf|1', did = 'smoke-tomb-doc';
+      await matPut({ id:mid, name:'smoke-tomb-mat.pdf', kind:'pdf', size:1, blob:new Blob(['x']),
+                     cloud:{ docId:did, path:'books/p/'+did+'.pdf', name:did+'.pdf', size:1, uploadedAt:10 } });
+      await cloudqPut({ id:mid, name:'smoke-tomb-mat.pdf', size:1, queuedAt:Date.now() });
+      const qBefore = (await cloudqAll()).filter((x) => x.id === mid).length;
+      await matDelete(mid);
+      const mat = { tomb:Number(matDeleted[did]) || 0,
+                    qAfter:(await cloudqAll()).filter((x) => x.id === mid).length,
+                    gone:true };
+      try { await idbDelete(MAT_STORE, mid); } catch {}
+      // 还原内存与磁盘
+      known = JSON.parse(savedK); saveJSON(LS.known, known);
+      knownDeleted = JSON.parse(savedKD); saveJSON(LS.knownDeleted, knownDeleted);
+      matDeleted = JSON.parse(savedMD); saveJSON(LS.matDeleted, matDeleted);
+      settings.syncToken = savedTok;
+      return { unmark, remark, qBefore, mat };
+    `);
+    check('同步护栏 §2：unmarkKnown 写墓碑、重新标记冲掉；matDelete 按 docId 写墓碑并清队列',
+      sgTomb.unmark.gone === true && sgTomb.unmark.tomb > 0 && sgTomb.remark.back === true
+      && sgTomb.remark.tombCleared === true && sgTomb.qBefore === 1
+      && sgTomb.mat.tomb > 0 && sgTomb.mat.qAfter === 0, sgTomb);
+
+    // ── 同步护栏 §3：applying 期间的写请求不能丢（可控时钟，别真等 5 秒）──
+    const sgPending = await probe('同步护栏 §3 防抖不丢排', `
+      const savedZS = window.ZSync, savedGh = window.ghGet, savedPut = window.ghPut;
+      const savedTok = settings.syncToken, savedMig = settings.devicesMigratedAt;
+      const savedST = window.setTimeout, savedCT = window.clearTimeout;
+      const delays = [];
+      let release; const gate = new Promise((r) => { release = r; });
+      settings.syncToken = 'smoke-fake-token';
+      settings.devicesMigratedAt = Date.now();
+      window.ghGet = async () => null;
+      window.ghPut = async () => ({});
+      window.ZSync = Object.create(savedZS);
+      window.ZSync.syncNow = async () => { await gate; return { state:{records:{},srs:{},deletedCards:[]}, tombstones:[], devices:[] }; };
+      __syncPending = 0; if (syncTimer) clearTimeout(syncTimer); syncTimer = null; syncFirstAt = 0;
+      const p = syncNow({ quiet: true });
+      await new Promise((r) => savedST(r, 30));     // 让 syncNow 进入 applying
+      const applying = syncApplying;
+      window.setTimeout = (fn, ms) => { delays.push(ms); return 999; };
+      window.clearTimeout = () => {};
+      scheduleSync();                               // 应用远端期间的一次写请求
+      const pendingDuring = __syncPending;
+      // 真断言：旧代码在这里会 clearTimeout + 排 60000ms；修好后 applying 期间一个都不排
+      const noTimerWhileApplying = delays.indexOf(60000) < 0;
+      release(); await p;
+      window.setTimeout = savedST; window.clearTimeout = savedCT;
+      const out = { applying, pendingDuring, noTimerWhileApplying,
+                    pendingAfter: __syncPending, delays, timerSet: syncTimer === 999 };
+      window.ZSync = savedZS; window.ghGet = savedGh; window.ghPut = savedPut;
+      settings.syncToken = savedTok;
+      if (savedMig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = savedMig;
+      __syncPending = 0; syncTimer = null; syncFirstAt = 0;
+      return out;
+    `);
+    check('同步护栏 §3：applying 期间写请求记 pending，应用完 5s 补排（不真等）',
+      sgPending.applying === true && sgPending.pendingDuring > 0 && sgPending.noTimerWhileApplying === true
+      && sgPending.pendingAfter === 0 && (sgPending.delays || []).indexOf(5000) >= 0
+      && sgPending.timerSet === true, sgPending);
+
     // 收尾：别把页面留在阅读器/对话框上（后续只有静态检查了，但保持干净）
     await cdp.eval(`
       if (__inlineState) { const st = __inlineTeardown(); if (st && st.finish) st.finish(st.cancelValue); }

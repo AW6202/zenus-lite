@@ -22,7 +22,9 @@ window.ZSync = (function () {
   // v3（2026-12-01）：learner（卡片/生词/进度）并入同一份设备文件。
   // v2 及以前是「两个写者写同一个文件」：整包层写 progress/known/userCards，
   // 记录层紧接着把它覆盖成 records/srs —— 卡片和生词每次同步都被抹掉。
-  const SCHEMA = 3;
+  // v4（2026-12-01 同步护栏）：learner 增 knownDeleted / matDeleted 两本墓碑账（删除跨设备）。
+  // 升 schema 只为「新文件带上字段」；读老文件不认 schema 数字，缺字段一律当空对象。
+  const SCHEMA = 4;
   const CACHE_KEY = 'zenus.ghcache.v1';
   const CACHE_MAX = 60;
 
@@ -49,7 +51,19 @@ window.ZSync = (function () {
   // progress/log/known/userCards 见各自的合并规则；overrides = 材料库里带 __override
   // 的「改过的卡」（pack 卡是同一份 pack.json，不用同步）；deleted = 卡片墓碑。
   function emptyLearner() {
-    return { progress: {}, log: [], known: {}, userCards: [], overrides: [], deleted: [] };
+    return { progress: {}, log: [], known: {}, userCards: [], overrides: [], deleted: [],
+             knownDeleted: {}, matDeleted: {} };
+  }
+
+  // 墓碑账是 { key: ts }：只留非空 key + 正时间戳，坏值不能把合并拖成 NaN。
+  function tombMap(v) {
+    const o = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+    const out = {};
+    for (const [k, ts] of Object.entries(o)) {
+      const n = Number(ts) || 0;
+      if (k && n > 0) out[k] = n;
+    }
+    return out;
   }
 
   function cleanLearner(l) {
@@ -63,6 +77,8 @@ window.ZSync = (function () {
       userCards: arr(l.userCards, (c) => c && c.id && c.front),
       overrides: arr(l.overrides, (c) => c && c.id),
       deleted: arr(l.deleted, (x) => !!x),
+      knownDeleted: tombMap(l.knownDeleted),
+      matDeleted: tombMap(l.matDeleted),
     };
   }
 
@@ -94,6 +110,31 @@ window.ZSync = (function () {
       const cur = out.known[w];
       if (!cur || tsOf(v) > tsOf(cur)) out.known[w] = v;
     }
+    // 已掌握删除墓碑（2026-12-01 §2.1）：ts 取最大合并（单调：删了就是删了）。
+    // 再按 ts 裁决与 known 的冲突：墓碑 ts >= known ts → 从 known 里删掉；
+    // known ts > 墓碑 ts（明确更晚的重新标记）→ 丢掉墓碑。v3 文件没这字段 = 空对象，
+    // 所以旧设备的 known 冲不掉本机墓碑。
+    const mergeTomb = (ta, tb, live, tsOfLive) => {
+      const t = { ...ta };
+      for (const [k, v] of Object.entries(tb)) {
+        if (!t[k] || Number(v) > Number(t[k])) t[k] = Number(v);
+      }
+      for (const [k, ts] of Object.entries(t)) {
+        const lt = tsOfLive(live[k]);
+        if (lt > Number(ts)) delete t[k];       // 更晚的重新标记胜
+        else if (live[k]) delete live[k];        // 墓碑 >= 标记 → 这条 known 不复活
+      }
+      return t;
+    };
+    out.knownDeleted = mergeTomb(a.knownDeleted, b.knownDeleted, out.known, tsOf);
+    // 材料删除墓碑（§2.2）：同一 id 取最大 ts；不在这里删记录 —— 记录层的「不复活」在
+    // app.js 生成记录/云端书库两处按墓碑裁决。墓碑只负责「不再出现/不再排队」，
+    // 对端字节和云端文件都不动（云端删除本就没做，别实现成跨设备删文件）。
+    const md = { ...a.matDeleted };
+    for (const [id, ts] of Object.entries(b.matDeleted)) {
+      if (!md[id] || Number(ts) > Number(md[id])) md[id] = Number(ts);
+    }
+    out.matDeleted = md;
     // 卡片：一张一条，updatedAt 新者胜（同一张卡在两台设备上都改过时，后改的赢）
     const pickLater = (xs, ys) => {
       const m = new Map();
@@ -412,11 +453,76 @@ window.ZSync = (function () {
     return { state, taken, tombstones, revived, devices: seenDevices, uploaded: payload.length, path };
   }
 
+  // ── 同步护栏纯函数（2026-12-01 §3）─────────────────────────────
+  // 单飞：并发调用只跑一次，所有调用方拿到**同一个 Promise**（结果/异常都一样）；
+  // settled 之后把槽清空，下一次调用能再跑。用 then 清空而不是 finally 里的同步赋值，
+  // 保证「await 完第一次之后立刻再调」拿到的是新的一轮。
+  function singleFlight(fn) {
+    let running = null;
+    return function (...args) {
+      if (running) return running;
+      const p = Promise.resolve().then(() => fn.apply(this, args));
+      running = p;
+      const clear = () => { if (running === p) running = null; };
+      p.then(clear, clear);
+      return p;
+    };
+  }
+
+  /** §2.2：材料墓碑是否比这条记录的 updatedAt 新 —— 严格更新才算有效（更晚的重传能复活）。 */
+  function matTombNewer(matDeleted, id, updatedAt) {
+    const t = Number((matDeleted || {})[id]) || 0;
+    return t > 0 && t > (Number(updatedAt) || 0);
+  }
+
+  /**
+   * §2.2：从合并后的记录里算「云端书库」清单（本机材料库没有、云端有）。
+   * 墓碑 id 一律不进清单；只碰本机清单，**不删云端文件、不删对端字节**。
+   */
+  function cloudOnlyOf(records, localIds, matDeleted) {
+    const local = new Set(localIds || []);
+    const out = [];
+    for (const [docId, rec] of Object.entries(records || {})) {
+      if (!rec || rec.deleted || !rec.cloud || !rec.cloud.path) continue;
+      if (local.has(rec.key) || local.has(docId)) continue;
+      if (matTombNewer(matDeleted, docId, rec.updatedAt)) continue;
+      out.push({
+        docId,
+        key: rec.key || '',
+        name: rec.cloud.origName || rec.name || '',
+        fileName: rec.cloud.name || '',
+        kind: (rec.cloud && rec.cloud.kind) || rec.kind || '',
+        size: Number(rec.cloud.size) || 0,
+        md5: rec.cloud.md5 || '',
+        path: rec.cloud.path,
+        uploadedAt: Number(rec.cloud.uploadedAt) || 0,
+      });
+    }
+    out.sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+    return out;
+  }
+
+  /**
+   * 防抖排期：距 firstAt 超过 maxWait 就立即跑（返回 0），否则等 wait 毫秒；
+   * 接近上限时把 wait 截到剩余窗口，否则「每次写都重排 60s」会在 179s 处再推 60s，
+   * 3 分钟上限就不成立了（§3 验收点）。firstAt=0 / now 缺失按 0 处理，
+   * 纯函数、不读时钟 —— 测试可用可控时钟。
+   */
+  function debounceDelay(firstAt, now, opts) {
+    const o = opts || {};
+    const wait = Number(o.wait) || 60000;
+    const maxWait = Number(o.maxWait) || 180000;
+    const since = Math.max(0, (Number(now) || 0) - (Number(firstAt) || 0));
+    if (since >= maxWait) return 0;
+    return Math.max(0, Math.min(wait, maxWait - since));
+  }
+
   return {
     SCHEMA, pathOf, dirOf, safeName, emptyState,
     emptyLearner, cleanLearner, mergeLearner,
     recordOf, mergeRecord, mergeStates, unionHistory,
     githubDriver, oneDriveDriver, ghTransport: githubDriver,   // ghTransport 是旧名，留一版兼容
     b64encode, b64decode, syncNow,
+    singleFlight, debounceDelay, matTombNewer, cloudOnlyOf,
   };
 })();
