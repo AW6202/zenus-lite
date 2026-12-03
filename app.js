@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.5';
+const BUILD = '2026-12-03.6';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -231,6 +231,16 @@ function coreCall(cmd, args = {}, timeout = 15000) {
   return nativeCall(cmd, args, timeout).catch(() => null);
 }
 
+// 2026-12-03 诊断：把网页侧阶段写进原生 action log（同一份 aegis-MMdd.log）。
+// 手机上网页在调用 ocr.image 之前就崩时，原生日志一条 OCR 都没有；这个打点是唯一的证据。
+// 关键阶段用 await，保证崩溃前这条已经落盘。
+async function nativeLog(msg) {
+  try {
+    if (!nativePort()) return;
+    await nativeCall('webLog', { msg: String(msg).slice(0, 280) }, 3000);
+  } catch { /* 打点失败不影响主流程 */ }
+}
+
 // 桌面快捷方式：原生把 route 记在 SharedPreferences（网页读不到它），由桥的 shortcut.take 取走即清。
 // 冷启动（init 里调）和「App 已开时点图标」（原生发 zenus:shortcut 事件）都走这一条。
 // 听书那条 route 不会到网页：原生点了就直接起前台服务，不绕网页。
@@ -243,6 +253,13 @@ async function takeShortcut() {
   render();
 }
 window.addEventListener('zenus:shortcut', () => { takeShortcut(); });
+// 2026-12-03 诊断：JS 异常/未处理 rejection 也落进原生日志（网页崩了才知道崩在哪）。
+window.addEventListener('error', (e) => {
+  nativeLog('js error ' + (e.message || '') + ' @' + (e.filename || '') + ':' + (e.lineno || 0));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  nativeLog('js rejection ' + String((e && e.reason) || '').slice(0, 200));
+});
 
 // AI 收口：App 里走原生 ai.ask（统一 key/规则/偏好/产物），浏览器里返回 null 走原来的直连
 async function coreAsk(skill, opts = {}) {
@@ -6801,6 +6818,7 @@ function ocrStatus(text) {
 
 // 渲染一张约 1800px 宽的高清页给 OCR（屏幕画布只有 ~700px，认字太糊）
 async function renderHiResPageCanvas(pageNo) {
+  await nativeLog('hiRes enter page=' + pageNo);
   const page = await RDR.pdf.getPage(pageNo);
   const base = page.getViewport({ scale: 1 });
   const scale = Math.max(1.5, Math.min(4, 1800 / base.width));
@@ -6808,7 +6826,9 @@ async function renderHiResPageCanvas(pageNo) {
   const hi = document.createElement('canvas');
   hi.width = Math.floor(vp.width);
   hi.height = Math.floor(vp.height);
+  await nativeLog('hiRes canvas ' + hi.width + 'x' + hi.height);
   await page.render({ canvasContext: hi.getContext('2d'), viewport: vp }).promise;
+  await nativeLog('hiRes rendered');
   return hi;
 }
 
@@ -6822,7 +6842,9 @@ async function ocrCanvasNative(canvas, opts) {
   try {
     // JPEG 而不是 PNG：1800×2500 的文字页 PNG 常有几 MB，过桥还要 base64 (+33%)；
     // JPEG 0.92 对 OCR 没有可测差别，传输体积小一个量级（2026-11-16 改）。
+    await nativeLog('canvasNative in ' + canvas.width + 'x' + canvas.height + ' strict=' + strict);
     const b64 = String(canvas.toDataURL('image/jpeg', 0.92)).replace(/^data:image\/jpeg;base64,/, '');
+    await nativeLog('toDataURL ok b64=' + b64.length);
     const t0 = Date.now();
     // P1（2026-12-03）：coreCall 把所有失败吞成 null，strict 根本接不到异常 ——
     // 真机 ok:false / 90s 超时都被当成「这页没字」，全转要等 3 页才停。
@@ -6932,12 +6954,15 @@ async function ocrCurrentPage() {
   const canvas = document.getElementById('pdfCanvas');
   if (!canvas || !canvas.width) return toast('先把这一页渲染出来');
   ocrBusy = true;
+  await nativeLog('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
   try {
     // ① 手机：先试原生 PaddleOCR（准、快、离线）
     ocrStatus('正在用原生 OCR 识别…');
     let hi = null;
-    try { hi = await renderHiResPageCanvas(RDR.page); } catch { hi = null; }
+    try { hi = await renderHiResPageCanvas(RDR.page); } catch (e) { await nativeLog('hiRes FAIL ' + (e && e.message || e)); hi = null; }
+    await nativeLog('hiRes result ' + (hi ? hi.width + 'x' + hi.height : 'null'));
     const native = hi ? await ocrCanvasNative(hi) : null;
+    await nativeLog('native result ' + (native ? 'lines=' + native.lines.length : 'null'));
     if (native) {
       RDR.textLines = native.lines;
       RDR.textMode = true;
