@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.10';
+const BUILD = '2026-12-03.11';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -3940,6 +3940,11 @@ function renderSettings() {
     <div class="row" style="margin-bottom:8px"><button class="btn ghost" id="ocrSelfTest">OCR 自检（原生）</button></div>
     <div class="hint" id="ocrSelfTestOut"></div>
     <div class="row" style="margin-bottom:8px">
+      <button class="btn ghost" id="paddleNnapi">Paddle·NNAPI 自检</button>
+      <button class="btn ghost" id="paddleXnn">Paddle·XNNPACK 自检</button>
+    </div>
+    <div class="hint" id="paddleSelfTestOut"></div>
+    <div class="row" style="margin-bottom:8px">
       <a class="btn" href="demo.html" style="display:block;text-align:center;text-decoration:none;color:var(--text)">看「要点 → 题 → 重写」试验</a>
     </div>
     <div class="hint" id="nativeStatus">原生桥：检测中…</div>
@@ -3988,6 +3993,27 @@ function renderSettings() {
       ost.disabled = false;
     }
   };
+  // 2026-12-03（选项 1）：Paddle det 在非 CPU 后端（NNAPI/XNNPACK）上的自检。
+  const paddleTest = (ep, btn) => async () => {
+    const out = $('#paddleSelfTestOut');
+    const show = (s) => { if (out) out.textContent = s; console.log('paddle selftest ' + s); };
+    if (!nativePort()) { show('没有原生桥（浏览器环境）'); return; }
+    btn.disabled = true;
+    try {
+      show(ep + ' 开始…（可能要等一两分钟）');
+      const t0 = Date.now();
+      const r = await nativeCall('ocr.paddleSelftest', { w: 1120, h: 1600, ep }, 300000);
+      show(ep + ' → ' + ((r && r.result) || '空') + '（' + (Date.now() - t0) + 'ms）');
+    } catch (e) {
+      show(ep + ' 失败：' + ((e && e.message) || e));
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  const pn = $('#paddleNnapi');
+  if (pn) pn.onclick = paddleTest('nnapi', pn);
+  const px = $('#paddleXnn');
+  if (px) px.onclick = paddleTest('xnnpack', px);
   // 同步年龄：2026-11-16 实测「同步静默停了 14 天没人知道」，所以这里必须显式写出来
   (function showSyncAge() {
     const el = $('#syncAge');
