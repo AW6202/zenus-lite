@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.7';
+const BUILD = '2026-12-03.8';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -6967,6 +6967,16 @@ async function ocrCurrentPage() {
   ocrBusy = true;
   console.log('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
   await nativeLog('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
+  // 2026-12-03 诊断：先跑一次零张量 selftest（同 shape），把「纯 ORT 崩」和「输入相关崩」分开。
+  try {
+    console.log('selftest start');
+    const st = await nativeCall('ocr.selftest', {}, 180000);
+    console.log('selftest ' + (st && st.result));
+    await nativeLog('selftest ' + (st && st.result));
+  } catch (e) {
+    console.log('selftest err ' + (e && e.message));
+    await nativeLog('selftest err ' + (e && e.message));
+  }
   try {
     // ① 手机：先试原生 PaddleOCR（准、快、离线）
     ocrStatus('正在用原生 OCR 识别…');
