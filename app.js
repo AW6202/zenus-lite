@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.9';
+const BUILD = '2026-12-03.10';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -3937,6 +3937,8 @@ function renderSettings() {
     <h2>关于</h2>
     <div class="row" style="margin-bottom:8px"><button class="btn" id="checkUpdate">检查更新</button></div>
     <div class="row" style="margin-bottom:8px"><button class="btn" id="diagBtn">诊断（页面出问题时点这个）</button></div>
+    <div class="row" style="margin-bottom:8px"><button class="btn ghost" id="ocrSelfTest">OCR 自检（原生）</button></div>
+    <div class="hint" id="ocrSelfTestOut"></div>
     <div class="row" style="margin-bottom:8px">
       <a class="btn" href="demo.html" style="display:block;text-align:center;text-decoration:none;color:var(--text)">看「要点 → 题 → 重写」试验</a>
     </div>
@@ -3966,6 +3968,26 @@ function renderSettings() {
     toast('设置已保存');
   };
   refreshNativeStatus();
+  // 2026-12-03 诊断：设置页直接触发原生 OCR 零张量自检（不依赖打开 PDF/选择文件）。
+  const ost = $('#ocrSelfTest');
+  if (ost) ost.onclick = async () => {
+    const out = $('#ocrSelfTestOut');
+    const show = (s) => { if (out) out.textContent = s; console.log('selftest ' + s); };
+    if (!nativePort()) { show('没有原生桥（浏览器环境）'); return; }
+    ost.disabled = true;
+    try {
+      for (const sz of [{ w: 320, h: 320 }, { w: 1120, h: 1600 }]) {
+        show('开始 ' + sz.w + 'x' + sz.h + ' …（可能要等一两分钟）');
+        const t0 = Date.now();
+        const r = await nativeCall('ocr.selftest', sz, 240000);
+        show(sz.w + 'x' + sz.h + ' → ' + ((r && r.result) || '空') + '（' + (Date.now() - t0) + 'ms）');
+      }
+    } catch (e) {
+      show('失败：' + ((e && e.message) || e));
+    } finally {
+      ost.disabled = false;
+    }
+  };
   // 同步年龄：2026-11-16 实测「同步静默停了 14 天没人知道」，所以这里必须显式写出来
   (function showSyncAge() {
     const el = $('#syncAge');
