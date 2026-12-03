@@ -259,6 +259,105 @@ const FIXTURE = `
       etag.calls.length === 2 && etag.calls[1] === 'W/"abc123"' && etag.secondCached === true
       && etag.firstSha === 'sha-1' && etag.secondSha === 'sha-1', etag);
 
+    // ── 6b.（2026-12-02 §6）>1MB 的正文：Contents 回 encoding:none + content:''，
+    //        必须照 sha 去 Blobs 接口取回。旧代码原样返回空串 → 上层 JSON.parse 抛
+    //        `Unexpected end of JSON input`（真机 1.1MB 那本）。
+    const bigBlob = await cdp.eval(`
+      const BODY = JSON.stringify({ name: '大书', chapters: [{ title: '第1章', text: 'x'.repeat(40) }] });
+      const mk = (kind) => {
+        const calls = [];
+        const fakeFetch = async (url, opts) => {
+          calls.push({ url, inm: (opts.headers && opts.headers['If-None-Match']) || '' });
+          if (url.indexOf('/git/blobs/') >= 0) {
+            // 只有大小写对得上 sha 的请求才回正文，顺手验「URL 拼对了」
+            if (url.indexOf('/git/blobs/sha-big') < 0) return { status: 404, ok: false, headers: { get: () => null }, json: async () => ({}) };
+            return { status: 200, ok: true, headers: { get: () => null },
+                     json: async () => ({ content: ZSync.b64encode(BODY), encoding: 'base64', size: BODY.length }) };
+          }
+          if (kind === 'inline') {
+            // 小文件：Contents 直接把正文内联回来
+            return { status: 200, ok: true, headers: { get: () => 'W/"small"' },
+                     json: async () => ({ content: ZSync.b64encode(BODY), encoding: 'base64', sha: 'sha-big' }) };
+          }
+          // 第二次带 If-None-Match 过来 → 304，走缓存（真实 GitHub 的行为）
+          if (opts.headers && opts.headers['If-None-Match'] === 'W/"big"') {
+            return { status: 304, ok: false, headers: { get: () => null }, json: async () => ({}) };
+          }
+          // >1MB：正文不内联，只给 sha
+          return { status: 200, ok: true, headers: { get: () => 'W/"big"' },
+                   json: async () => ({ content: '', encoding: 'none', sha: 'sha-big', size: 1103283 }) };
+        };
+        return { calls, t: ZSync.githubDriver({ token: 'x', repo: 'o/r', fetchImpl: fakeFetch }) };
+      };
+      const blobOf = (calls) => calls.filter((c) => c.url.indexOf('/git/blobs/') >= 0).length;
+      const contentsOf = (calls) => calls.filter((c) => c.url.indexOf('/contents/') >= 0).length;
+      const decoded = (f) => { try { return JSON.parse(ZSync.b64decode(f.content)).name; } catch (e) { return 'ERR:' + e.message; } };
+
+      // ① Contents 回 encoding:none → 必须发 blob 请求并解出正文
+      const big = mk('none');
+      const one = await big.t.get('p-alice/texts/mbig.json');
+      const r1 = { enc: one.encoding, sha: one.sha, decoded: decoded(one), blob: blobOf(big.calls), contents: contentsOf(big.calls) };
+
+      // ② 同一条再读一次（304 走缓存）：正文还得在，且靠 memo 不多打一次 blob
+      const two = await big.t.get('p-alice/texts/mbig.json');
+      const r2 = { cached: !!two.cached, decoded: decoded(two), blob: blobOf(big.calls), inm: big.calls[big.calls.length - 1].inm };
+
+      // ③ 小文件（Contents 内联）→ 一次 blob 都不该发
+      const small = mk('inline');
+      const three = await small.t.get('p-alice/texts/msmall.json');
+      const r3 = { decoded: decoded(three), blob: blobOf(small.calls), contents: contentsOf(small.calls) };
+
+      // ④ 路径无关：记录文件（device json）>1MB 也走同一条，不另开分支
+      const dev = mk('none');
+      const four = await dev.t.get('p-alice/dev-a.json');
+      const r4 = { decoded: decoded(four), blob: blobOf(dev.calls) };
+
+      // ⑤ blob 取不到时给人话（带 HTTP 码），不是空串往下传
+      const bad = ZSync.githubDriver({ token: 'x', repo: 'o/r', fetchImpl: async (url) => {
+        if (url.indexOf('/git/blobs/') >= 0) return { status: 502, ok: false, headers: { get: () => null }, json: async () => ({}) };
+        return { status: 200, ok: true, headers: { get: () => null },
+                 json: async () => ({ content: '', encoding: 'none', sha: 'sha-x' }) };
+      } });
+      let badMsg = '';
+      try { await bad.get('p-alice/texts/mbad.json'); } catch (e) { badMsg = String(e.message || e); }
+
+      // ⑥ P2：metaOnly = 只为拿 sha（上传幂等），200/304 都不许补 blob
+      const meta = mk('none');
+      const five = await meta.t.get('p-alice/dev-meta.json', { metaOnly: true });
+      const r5 = { enc: five.encoding, sha: five.sha, blob: blobOf(meta.calls),
+                   contents: contentsOf(meta.calls) };
+      const six = await meta.t.get('p-alice/dev-meta.json', { metaOnly: true });
+      const r6 = { cached: !!six.cached, blob: blobOf(meta.calls),
+                   inm: meta.calls[meta.calls.length - 1].inm };
+      // ⑦ 回归保护：不传 metaOnly 的默认读取仍补正文
+      const dflt = mk('none');
+      await dflt.t.get('p-alice/dev-dflt.json');
+      const seven = await dflt.t.get('p-alice/dev-dflt.json');
+      const r7 = { blob: blobOf(dflt.calls), decoded: decoded(seven) };
+
+      return { r1, r2, r3, r4, r5, r6, r7, badMsg };
+    `);
+    check('>1MB 正文：Contents 回 encoding:none + sha → 走 Blobs 取回并解出（旧码只剩空串，必挂）',
+      bigBlob.r1.enc === 'base64' && bigBlob.r1.decoded === '大书'
+      && bigBlob.r1.blob === 1 && bigBlob.r1.contents === 1, bigBlob.r1);
+    check('304 复用缓存时正文不丢，且不重复打 Blobs 接口（memo）',
+      bigBlob.r2.cached === true && bigBlob.r2.decoded === '大书' && bigBlob.r2.blob === 1
+      && bigBlob.r2.inm === 'W/"big"', bigBlob.r2);
+    check('Contents 已内联正文（小文件）→ 一次 Blobs 都不发（少一次调用）',
+      bigBlob.r3.decoded === '大书' && bigBlob.r3.blob === 0 && bigBlob.r3.contents === 1, bigBlob.r3);
+    check('路径无关：device json 也走同一条回退，不为记录文件另开分支',
+      bigBlob.r4.decoded === '大书' && bigBlob.r4.blob === 1, bigBlob.r4);
+    check('Blobs 取不到时抛人话（带 HTTP 码），不把空串往下传',
+      /取回正文失败/.test(bigBlob.badMsg || '') && /502/.test(bigBlob.badMsg || ''), bigBlob.badMsg);
+    check('P2 >1MB metaOnly（200）：只要 sha、不打 Blobs（fetch 计数 0）（旧码必挂）',
+      bigBlob.r5.sha === 'sha-big' && bigBlob.r5.enc === 'none'
+      && bigBlob.r5.blob === 0 && bigBlob.r5.contents === 1, bigBlob.r5);
+    check('P2 metaOnly（304）：复用缓存也不补正文、不多打 Blobs',
+      bigBlob.r6.cached === true && bigBlob.r6.blob === 0
+      && bigBlob.r6.inm === 'W/"big"', bigBlob.r6);
+    check('P2 默认 get 仍补正文（只有显式 metaOnly 才跳过）',
+      bigBlob.r7.blob === 1 && bigBlob.r7.decoded === '大书', bigBlob.r7);
+
     // ── 7. 上传内容只含自己的记录 + 别人文件还在 ──
     const own = await evalT(cdp, FIXTURE + `
       const t = mkTransport();

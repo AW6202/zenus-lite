@@ -967,6 +967,10 @@ async function softDeleteCard(id) {
   await idbPut('cards', { ...prev, deletedAt: Date.now(), updatedAt: Date.now() });
   state.learner.deleted.add(id);
   delete state.learner.overrides[id];
+  // §1（2026-12-02）：内存里的自建卡也要摘掉。以前只加墓碑不摘内存，
+  // allCards() 渲染时过滤得掉，可「本机卡」计数一直数着它（真机 33 vs 29）。
+  const k = userCards.findIndex((c) => c && c.id === id);
+  if (k >= 0) { userCards.splice(k, 1); saveJSON(LS.userCards, userCards); }
   scheduleSync();                       // 墓碑要传出去，否则别的设备会把卡推回来
   if (state.tab === 'browse' || state.tab === 'review') render();
   return true;
@@ -1686,7 +1690,8 @@ async function openStoredMaterial(id, chIndex) {
     }
     resetBook();
     RDR.kind = rec.kind === 'epub' ? 'epub' : (rec.kind === 'md' ? 'md' : 'text');
-    RDR.book = { id: rec.id, name: rec.name, chapters: rec.chapters, origin: rec.origin || null };
+    // P4（2026-12-03）：旧记录可能没有 chapters，直接塞进去会让 applyReadPos 等处 TypeError
+    RDR.book = { id: rec.id, name: rec.name, chapters: rec.chapters || [], origin: rec.origin || null };
     RDR.ch = 0;
     RDR.key = rec.id;
     RDR.pageIdx = 0;
@@ -1976,6 +1981,21 @@ function course() {
   }
   return state.pack?.courses.find((c) => c.id === state.courseId) || null;
 }
+/**
+ * §1（2026-12-02）：一张卡是不是被墓碑（软删）压住了。
+ * allCards() 用它过滤渲染，设置页计数与顶部课程下拉也必须同口径 ——
+ * 真机 2026-12-02 就是这里不一致：列表里 29 张，设置页「本机卡 33」（另有 4 个墓碑）。
+ */
+function cardTombstoned(id) {
+  const L = state.learner;
+  return !!(L && L.ready && L.deleted && L.deleted.has(id));
+}
+
+/** 我自己的卡里，没被墓碑压住的那些（计数/下拉用；渲染仍走 allCards()）。 */
+function liveUserCards() {
+  return userCards.filter((c) => c && !cardTombstoned(c.id));
+}
+
 function allCards() {
   let arr = course()?.cards || [];
   const L = state.learner;
@@ -1997,7 +2017,14 @@ function dueQueue() {
 function renderHeader() {
   const sel = $('#courseSel');
   const list = [...(state.pack?.courses || [])];
-  if (userCards.length) list.unshift({ id: MINE_ID, title: `我的生词（${userCards.length}）` });
+  // §1：下拉里的 N 用「过滤墓碑后」的条数，跟设置页同一口径
+  const mine = liveUserCards();
+  if (mine.length) list.unshift({ id: MINE_ID, title: `我的生词（${mine.length}）` });
+  // P5：卡被删光后「我的生词」选项消失，courseId 还指着它 → 下拉看着是别的书、正文却空
+  if (!mine.length && state.courseId === MINE_ID) {
+    state.courseId = list.length ? list[0].id : '';
+    saveJSON('zenus.course.v1', state.courseId);
+  }
   sel.innerHTML = list
     .map((c) => `<option value="${c.id}"${c.id === state.courseId ? ' selected' : ''}>${c.title}</option>`)
     .join('');
@@ -3555,9 +3582,17 @@ function cloudKindOf(name) {
   return 'text';
 }
 
-/** 网盘网页链接（电脑端用这个去下，App 里才有直接下载）。 */
+/**
+ * 网盘网页链接（电脑端用这个去下，App 里才有直接下载）。
+ * §3（2026-12-02）：要打开的是**所在目录**，不是那个文件 —— 以前直接把 path（云端文件名
+ * `m<16hex>.pdf`）塞给百度，百度根本定位不到，点开是空白/首页。取 dirname 再编码；
+ * 没有 `/` 就原样（不猜目录）。
+ */
 function baiduPanLink(path) {
-  return 'https://pan.baidu.com/disk/main#/index?category=all&path=' + encodeURIComponent(String(path || ''));
+  const p = String(path || '');
+  const k = p.lastIndexOf('/');
+  const dir = k < 0 ? p : (p.slice(0, k) || '/');
+  return 'https://pan.baidu.com/disk/main#/index?category=all&path=' + encodeURIComponent(dir);
 }
 
 /** 云端书库一行里的大小：整数 KB/MB，别显示一串字节数。 */
@@ -3567,6 +3602,14 @@ function fmtSizeShort(n) {
   if (b >= 1024) return Math.round(b / 1024) + 'KB';
   return b + 'B';
 }
+
+/**
+ * §5（2026-12-02）：电脑端提示照实写。
+ * 以前写「下完导入即可接上阅读位置」——其实哈希文件名不改名根本接不上（真机实测）；
+ * 现在导入会自动还原原名（restoreOrigName），这句才成立。顺带去掉原句末尾多出来的一个「）」。
+ */
+const DESKTOP_PAN_TIP = '电脑端下载网盘文件：点「网盘」打开所在目录，下载后直接在「材料 → 选择文件」导入即可'
+  + '（哈希文件名会自动还原原名，位置照样接上）。';
 
 /**
  * 「材料」页底部的云端书库表（P1-6 / P2-10）。
@@ -3580,8 +3623,8 @@ function cloudLibHtml() {
     return '<h2>云端书库</h2><div class="hint">'
       + (native
         ? '云端没有「本机缺」的书 —— 书都在，或者还没同步过。'
-        : '云端书库清单来自同步记录（在 App 里同步过才会出现）。电脑端不能直接下载：'
-          + '点「网盘」去百度网盘下，下完在这里导入，阅读位置照样接上。')
+        : '云端书库清单来自同步记录（在 App 里同步过才会出现）。'
+          + DESKTOP_PAN_TIP)
       + '</div>';
   }
   const rows = list.map((x) => {
@@ -3602,8 +3645,7 @@ function cloudLibHtml() {
   }).join('');
   const tip = (native
     ? '这些书云端有、这台设备上没有：点「下载」拉回本机（还原原文件名，阅读位置自动接上）。'
-    : '电脑端不能直接下载网盘文件：点「网盘」去百度网盘下，下完导入即可接上阅读位置。'
-      + '（电脑上手动导入的书不会自动上传 —— 浏览器里没有桥。）')
+    : DESKTOP_PAN_TIP)
     + ' 两类行：<b>网盘文件</b>（有原文件）与<b>正文</b>（无原文件，点「拉取正文」，App 与浏览器都能用）。';
   return `<h2>云端书库（${list.length}）</h2>`
     + `<div class="hint">${tip}</div><div class="hint" id="cloudMsg"></div><div class="list">${rows}</div>`;
@@ -3704,7 +3746,13 @@ async function textPull(docId, btn) {
       toast('云端没有这份正文，等原设备同步一次');
       return false;
     }
-    const payload = JSON.parse(ZSync.b64decode(file.content));
+    // §6（2026-12-02）：云端没正文时别把 `Unexpected end of JSON input` 甩给人看
+    // （真机 1.1MB 那本就是这么报的：Contents 回 content:''，解析直接炸）。
+    const b64 = String(file.content || '');
+    if (!b64) throw new Error('云端正文为空或读取失败，稍后再试一次');
+    let payload = null;
+    try { payload = JSON.parse(ZSync.b64decode(b64)); }
+    catch { throw new Error('云端正文读不回来（数据不完整或已损坏），稍后再试一次'); }
     if (!payload || !Array.isArray(payload.chapters) || !payload.chapters.length) {
       throw new Error('云端正文没有章节内容');
     }
@@ -3903,14 +3951,18 @@ function renderSettings() {
     const when = last ? fmtWhen(last) : '从未成功同步';
     const ageTxt = !last ? '' : (ageD <= 0 ? '（今天）' : '（' + ageD + ' 天前）');
     // §1：书记录失败必须看得见 —— 整行红字 + 原因，不只靠一闪而过的 toast。
-    // syncError（整轮失败）既有行为不动，两者可同时在。
+    // §7（2026-12-02）：整轮失败（settings.syncError）也必须变红。真机坏 token 时只有
+    // 「上次失败：… 401」这行灰字，旁边还写着「上次同步 17:11（今天）」，看着像刚成功。
     const recErr = String(settings.syncRecordsError || '');
-    const red = stale || !!recErr;
+    const wholeErr = String(settings.syncError || '');
+    const red = stale || !!recErr || !!wholeErr;
     el.style.color = red ? '#b00020' : '';
-    el.textContent = '上次同步：' + when + ageTxt
-      + '；本机卡 ' + userCards.length + ' 张 · 生词 ' + Object.keys(known).length + ' 个'
+    // 时间行拆开：成功/失败各写一句，失败时不再让人以为「刚刚同步成功」。
+    // §2（2026-12-02）：known 是「已掌握词表」，别再写成「生词 M 个」。
+    el.textContent = (last ? '上次成功：' + when + ageTxt : '从未成功同步')
+      + (wholeErr ? '；上次失败：' + wholeErr : '')
+      + '；本机卡 ' + liveUserCards().length + ' 张 · 已掌握 ' + Object.keys(known).length + ' 条'
       + (stale ? ' —— 数据只在这台设备，换机或清缓存会丢' : '')
-      + (settings.syncError ? '；上次失败：' + settings.syncError : '')
       + (recErr ? '；书记录同步失败：' + recErr : '');
   })();
   // §1.2 正文同步：失败原因常驻红字（别只 toast 一闪而过），成功给索引份数
@@ -4220,10 +4272,16 @@ function renderSettings() {
     catch (e) { bundle = exportBundle(); }   // 库打不开也至少导出内存全量
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `zenus-learner-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    // §10（2026-12-02）：**不能**点完就 revoke。App 的 DownloadHelper 是异步去 fetch 这个
+    // blob URL 的（downloadBlobUrl 走 JS），立即释放 → 它取的时候 URL 已经失效，用户看到
+    // 「下载链接无效」。留一分钟再放；页面可能已经跳走，所以 try 兜住。
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* 已释放 */ } }, 60000);
+    // 顺带：点完得让人知道文件去哪了（WebView 的下载落在系统下载目录，桥回不了具体路径）
+    toast('已导出 ' + a.download + '（已保存到系统下载目录）');
   };
   $('#importProg').onclick = () => $('#fileProg').click();
   $('#fileProg').onchange = async (e) => {
@@ -4713,11 +4771,24 @@ function ghHeaders() {
 }
 
 async function ghGet(path) {
-  const r = await fetch('https://api.github.com/repos/' + settings.syncRepo + '/contents/' + path,
+  const apiBase = 'https://api.github.com/repos/' + settings.syncRepo;
+  const r = await fetch(apiBase + '/contents/' + path,
     { headers: ghHeaders(), cache: 'no-store' });
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('读取失败 HTTP ' + r.status);
-  return r.json();
+  const j = await r.json();
+  // P3（2026-12-03）：>1MB 的文件 Contents 只回 encoding:'none' + content:''（sha 还在）。
+  // 以前直接 r.json() 原样返回，回填与跨设备拉取都把空正文当「没内容」跳过 ——
+  // 回填还照样写 devicesMigratedAt，从此永久不再读旧 devices/。
+  if (j && !Array.isArray(j) && (j.encoding === 'none' || !j.content) && j.sha) {
+    const b = await fetch(apiBase + '/git/blobs/' + j.sha,
+      { headers: ghHeaders(), cache: 'no-store' });
+    if (!b.ok) throw new Error('取回正文失败 HTTP ' + b.status);
+    const bj = await b.json();
+    if (!bj || !bj.content) throw new Error('取回正文失败：返回内容为空');
+    return { ...j, content: bj.content, encoding: 'base64' };
+  }
+  return j;
 }
 
 async function ghPut(path, obj, sha) {
@@ -4810,6 +4881,10 @@ async function mergeState(remote) {
     for (const id of remote.deleted) {
       if (!id) continue;
       if (!state.learner.deleted.has(id)) { state.learner.deleted.add(id); changed++; }
+      // §1（2026-12-02）：别人删了的卡，内存里的自建卡也摘掉并计入 changed，
+      // 否则最后 saveJSON(LS.userCards) 会把墓碑卡又写回去，计数继续虚高。
+      const k = userCards.findIndex((c) => c && c.id === id);
+      if (k >= 0) { userCards.splice(k, 1); changed++; }
       const prev = await idbGet('cards', id);
       await idbPut('cards', { ...(prev || {}), id,
                               deletedAt: prev && prev.deletedAt || Date.now(), updatedAt: Date.now() });
@@ -4875,6 +4950,11 @@ async function showBundleInfo() {
 async function syncNowImpl(opts) {
   const quiet = opts && opts.quiet;
   if (!settings.syncToken) {
+    // P5：清空 token 后旧的 401 红字不能常驻（这一轮根本没发起请求）
+    if (settings.syncError) {
+      settings.syncError = '';
+      try { saveJSON(LS.settings, settings); } catch { /* ignore */ }
+    }
     if (!quiet) toast('先在设置里填 GitHub token');
     return null;
   }
@@ -4900,7 +4980,8 @@ async function syncNowImpl(opts) {
           for (const f of old) {
             if (!f || !f.name || !f.name.endsWith('.json')) continue;
             const one = await ghGet('devices/' + f.name);
-            if (!one || !one.content) continue;   // 列表里列了但取不到（刚被删）→ 跳过即可
+            // P3：取不到/空正文不再当「跳过」——以前照样写迁移标记，旧数据永久丢。
+            if (!one || !one.content) throw new Error('旧文件 ' + f.name + ' 内容为空');
             await mergeState(JSON.parse(b64decode(one.content)));
           }
           backfillOk = true;
@@ -4922,10 +5003,15 @@ async function syncNowImpl(opts) {
     let pulled = 0, files = 0;
     for (const f of (Array.isArray(listing) ? listing : [])) {
       if (!f.name.endsWith('.json') || f.name === deviceId() + '.json') continue;
-      const one = await ghGet(dir + '/' + f.name);
-      if (!one || !one.content) continue;
-      pulled += await mergeState(JSON.parse(b64decode(one.content)));
-      files++;
+      // P3：跨设备文件失败要留可见错误，别静默当成功（同步完成但数据没合并）
+      try {
+        const one = await ghGet(dir + '/' + f.name);
+        if (!one || !one.content) throw new Error('云端文件为空');
+        pulled += await mergeState(JSON.parse(b64decode(one.content)));
+        files++;
+      } catch (err) {
+        settings.devicesBackfillError = '跨设备文件 ' + f.name + ' 拉取失败：' + errText(err);
+      }
     }
     // 2) 推自己的文件 —— 只由记录层写一次（2026-12-01 v3）。
     //    这里以前还先 ghPut 一份整包 {progress,log,known,userCards}，紧接着被记录层
@@ -5203,7 +5289,7 @@ async function syncTexts() {
     if (currentPersonId() !== me || personEpoch !== ep) break;   // 切人了：别把 A 的正文写进 B 的目录
     try {
       const path = dir + '/texts/' + ZSync.safeName(docId) + '.json';
-      const old = await driver.get(path);                 // 已存在要带 sha，否则 GitHub 409
+      const old = await driver.get(path, { metaOnly: true });  // P2：只要 sha，别把 >1MB 正文拉回来
       await driver.put(path, json, old && old.sha);
       texts[docId] = { name: payload.name, kind: payload.kind, key: m.id, size, savedAt };
       uploaded++;
@@ -5288,6 +5374,34 @@ async function ensurePdfJs() {
 // 2026-11-26 用户实测：在选择框里点过文件夹、取消之后，同一个 input 再 click() 弹不出框
 // （Edge 应用窗 / 部分 WebView 都这样）。换节点等于把「出过一次框」的状态清零；
 // value 也一起清掉，否则「上次选过的那份再选一次」不触发 change。
+// 百度通道的远端文件名 = `m` + 16 位十六进制 + 扩展名（就是 cloudDocId，见 cloudDocId()）。
+// 电脑手动从网盘下回来的就是这个哈希名，直接导入 → key 变 `m7f5d8d306fc7a460.pdf|1234`，
+// 跟同步记录里的 `原名|大小` 对不上，阅读位置接不上（2026-12-02 真机）。
+const HASH_FILE_RE = /^m[0-9a-f]{16}\.[A-Za-z0-9]{1,8}$/;
+
+/**
+ * §4（2026-12-02）：导入时把哈希文件名还原成原名。
+ * 在本机已有的云端记录里找同名的那个（cloudOnlyList 里 `fileName` 就是 cloud.name、
+ * `name` 就是 cloud.origName），命中就用原名当材料名 —— key 随之变 `原名|大小`，位置自然接上。
+ * 认不出（无记录、大小不符、普通文件名）一律原样返回，行为跟以前完全一致。
+ */
+function restoreOrigName(f) {
+  const name = String((f && f.name) || '');
+  if (!HASH_FILE_RE.test(name)) return f;
+  let orig = '';
+  try {
+    const cands = cloudOnlyList().filter((x) => x && x.fileName === name);
+    // 大小也对上更稳（同名不同大小说明是另一份，别乱改名）；记录里没大小就只按名字认
+    const hit = cands.find((x) => !x.size || !f.size || Number(x.size) === Number(f.size));
+    orig = String((hit && hit.name) || '');
+  } catch { orig = ''; }
+  if (!orig || orig === name) return f;
+  // File.name 只读：包一层同字节的新 File，后面所有分支（含 docKey）都按原名走
+  try {
+    return new File([f], orig, { type: f.type || '', lastModified: f.lastModified || Date.now() });
+  } catch { return f; }
+}
+
 function bindFileInput(inp) {
   inp.onchange = (ev) => {
     const el = ev.target;
@@ -5306,8 +5420,10 @@ function openFilePicker() {
 }
 
 async function openBookFile(ev) {
-  const f = ev.target.files && ev.target.files[0];
-  if (!f) return;
+  const raw = ev.target.files && ev.target.files[0];
+  if (!raw) return;
+  // §4：从网盘下回来的哈希文件名先还原成原名（认不出就原样，行为不变）
+  const f = restoreOrigName(raw);
   // 2026-11-26：选到的是**文件夹**（没有扩展名、大小为 0、没有 MIME）→ 明确提示，留在选择页。
   // 以前会一路落到 openPdfFile，变成「打不开这个 PDF」且没有返回按钮，看着像「选择文件坏了」。
   if (!f.size && !f.type && !/\.[A-Za-z0-9]{1,6}$/.test(f.name || '')) {
@@ -6698,19 +6814,36 @@ async function renderHiResPageCanvas(pageNo) {
 
 // 手机上的原生 OCR（A3）：走桥 ocr.image（PP-OCRv5 + ONNX Runtime）。
 // 浏览器里没有原生桥，返回 null → 调用方退回 Tesseract（SPEC §4：电脑 = 网页 WASM 兜底）。
-async function ocrCanvasNative(canvas) {
+// §11（2026-12-02）：调用方能区分「这页真的没字」（null）和「桥报错了」（strict 时抛异常）。
+// 以前一律吞成 null，手机上于是「原生失败 → 静默退 Tesseract → 转圈到底」，还看不出原因。
+async function ocrCanvasNative(canvas, opts) {
+  const strict = !!(opts && opts.strict);
   if (!nativePort()) return null;
   try {
     // JPEG 而不是 PNG：1800×2500 的文字页 PNG 常有几 MB，过桥还要 base64 (+33%)；
     // JPEG 0.92 对 OCR 没有可测差别，传输体积小一个量级（2026-11-16 改）。
     const b64 = String(canvas.toDataURL('image/jpeg', 0.92)).replace(/^data:image\/jpeg;base64,/, '');
     const t0 = Date.now();
-    const r = await coreCall('ocr.image', { base64: b64, lang: 'zh' }, 90000);
+    // P1（2026-12-03）：coreCall 把所有失败吞成 null，strict 根本接不到异常 ——
+    // 真机 ok:false / 90s 超时都被当成「这页没字」，全转要等 3 页才停。
+    // strict 直接走 nativeCall（ok:false / 超时都会 reject）；非 strict 保留原来的吞错语义。
+    const args = { base64: b64, lang: 'zh' };
+    const r = await (strict ? nativeCall('ocr.image', args, 90000) : coreCall('ocr.image', args, 90000));
     if (!r || typeof r.text !== 'string' || !r.text.trim()) return null;
     const lines = r.text.split('\n').map((s) => s.trim()).filter(Boolean);
     if (!lines.length) return null;
     return { lines, ms: Number(r.ms) || (Date.now() - t0), boxes: Number(r.boxes) || 0, lowRes: !!r.lowRes };
-  } catch { return null; }
+  } catch (e) {
+    if (strict) throw new Error('原生 OCR 失败：' + errText(e));
+    return null;
+  }
+}
+
+// §11：1800px 的画布在手机上就是几十 MB（RGBA 1800×2500 ≈ 18MB）。连转十页不放就是 OOM 退出，
+// 所以每页用完立刻把尺寸归零 —— 这是给 GC 一个明确的「这块可以收了」信号。
+function releaseCanvas(c) {
+  if (!c) return;
+  try { c.width = 0; c.height = 0; } catch { /* 已释放 */ }
 }
 
 // 识别结果落档（§3 第 3 级：每段标 ocr、覆盖率可见、同页重转是替换）
@@ -6750,21 +6883,34 @@ async function ocrAllPages() {
   let failed = 0;
   let streak = 0;
   let lastReport = null;
+  let stopped = '';
   try {
     for (let n = from; n <= last; n++) {
       ocrStatus('转第 ' + n + ' / ' + last + ' 页…（成功 ' + done + '，失败 ' + failed + '）');
       const hi = await renderHiResPageCanvas(n).catch(() => null);
-      const native = hi ? await ocrCanvasNative(hi) : null;
-      if (native && native.lines.length) {
-        const saved = await saveOcrPage(native.lines, native.ms, n, native.lowRes);
-        if (saved) lastReport = saved.archive.coverage;
-        done++;
-        streak = 0;
-      } else {
+      try {
+        // §11（2026-12-02）：strict —— 原生报错（真机上崩机前兆）第一页就停，
+        // 不再等「连续 3 页」，那种情况下根本没有第三页。空页（没认出字）仍按连续计数。
+        const native = hi ? await ocrCanvasNative(hi, { strict: true }) : null;
+        if (native && native.lines.length) {
+          const saved = await saveOcrPage(native.lines, native.ms, n, native.lowRes);
+          if (saved) lastReport = saved.archive.coverage;
+          done++;
+          streak = 0;
+        } else {
+          failed++;
+          streak++;
+          if (streak >= 3) break;          // 连着三页抽不到，别把电耗在这
+        }
+      } catch (e) {
         failed++;
-        streak++;
-        if (streak >= 3) break;          // 连着三页抽不到，别把电耗在这
+        stopped = errText(e);              // 原生报错：带原因停下（别静默退 Tesseract）
+        break;
+      } finally {
+        releaseCanvas(hi);                 // 每页 1800px 画布必须立刻放掉，不然连转十页就 OOM
       }
+      // 让主线程喘口气：不插这个 await，十页渲染会连着占满，WebView 直接「无响应」
+      await new Promise((r) => setTimeout(r, 0));
     }
   } finally {
     ocrBusy = false;
@@ -6776,7 +6922,8 @@ async function ocrAllPages() {
     const cov = lastReport
       ? '；整份 ' + lastReport.pagesOk + '/' + lastReport.docPages + ' 页，失败 ' + lastReport.pagesFail + ' 页'
       : '';
-    toast('全转结束：成功 ' + done + ' 页，失败 ' + failed + ' 页' + cov);
+    toast((stopped ? '全转中止：' + stopped + '；' : '全转结束：')
+      + '成功 ' + done + ' 页，失败 ' + failed + ' 页' + cov);
   }
 }
 
@@ -8329,7 +8476,9 @@ async function editSourceVars(i) {
     const r = await nativeCall('loginVars', { url: src.url }, 6000);
     cur = (r && r.vars) || '';
   } catch { /* 没登录过就是空 */ }
-  // 多行内联：取消 = 什么都不做；空串确定 = 清空变量（原逻辑如此，保留）
+  // 多行内联：取消 = 什么都不做；空串确定 = 清空变量。
+  // §8（2026-12-02）：原生侧现在才真的支持清空 —— 以前 sourceVarsSet 收到空串是 no-op
+  // （「保存了但其实没删」），所以旧注释写的是「原逻辑如此，保留」。这句现在是事实。
   const v = await inlineAsk({
     title: '书源变量：每行 key=value；只有一串 JWT/token 就直接粘（整串当变量）',
     value: cur,
@@ -8339,7 +8488,8 @@ async function editSourceVars(i) {
   if (v === null) return;
   try {
     const n = await nativeCall('sourceVarsSet', { url: src.url, vars: v }, 8000);
-    toast('已保存 ' + (n || 0) + ' 个变量');
+    // 空串是「清空」这条指令，不是「保存了 0 个」——后者听着像什么都没做成
+    toast(String(v).trim() ? ('已保存 ' + (n || 0) + ' 个变量') : '已清空变量');
   } catch (e) {
     toast('保存失败：' + (e.message || e));
   }
@@ -10901,29 +11051,55 @@ async function ocrOutlineDraft() {
   const to = Math.min(RDR.total, Number(m[2] || m[1]));
 
   view.innerHTML = '<div class="empty"><span class="spin"></span> <span id="ocrTocTip">准备 OCR…</span></div>';
+  // §11（2026-12-02）：手机上有原生 OCR 就走原生 —— 以前这里只会 createWorker（Tesseract），
+  // 手机上 WASM 又慢又吃内存，真机表现是「一直转圈」，页多时整机卡死退出。
+  // 只有浏览器（没有原生桥）才用 Tesseract（SPEC §4：电脑 = 网页 WASM 兜底）。
+  const useNative = !!nativePort();
+  const all = [];
   try {
-    const T = await ensureTesseract();
-    const worker = await T.createWorker(['chi_sim', 'eng'], 1, {
-      workerPath: 'vendor/ocr/worker.min.js',
-      corePath: 'vendor/ocr/tesseract-core-simd-lstm.wasm.js',
-      langPath: 'vendor/ocr/',
-    });
-    const all = [];
-    try {
+    if (useNative) {
       for (let n = from; n <= to; n++) {
         const tip = document.getElementById('ocrTocTip');
-        if (tip) tip.textContent = '正在识别第 ' + n + ' / ' + to + ' 页…（每页十几秒）';
-        try { all.push(...(await ocrPageToLines(worker, n))); } catch { /* 单页失败跳过 */ }
+        if (tip) tip.textContent = '正在识别第 ' + n + ' / ' + to + ' 页…';
+        const hi = await renderHiResPageCanvas(n).catch(() => null);
+        let got = null;
+        try {
+          // strict：桥报错要抛出来。**不许**静默退 Tesseract —— 手机上一退就是转圈到底。
+          got = hi ? await ocrCanvasNative(hi, { strict: true }) : null;
+        } finally {
+          releaseCanvas(hi);
+        }
+        if (got && got.lines.length) all.push(...got.lines);
+        await new Promise((r) => setTimeout(r, 0));   // 喘口气，别把主线程焊死
       }
-    } finally {
-      try { await worker.terminate(); } catch { /* 已结束 */ }
+      if (!all.length) throw new Error('这几页没认出文字（换页码范围再试）');
+    } else {
+      const T = await ensureTesseract();
+      const worker = await T.createWorker(['chi_sim', 'eng'], 1, {
+        workerPath: 'vendor/ocr/worker.min.js',
+        corePath: 'vendor/ocr/tesseract-core-simd-lstm.wasm.js',
+        langPath: 'vendor/ocr/',
+      });
+      try {
+        for (let n = from; n <= to; n++) {
+          const tip = document.getElementById('ocrTocTip');
+          if (tip) tip.textContent = '正在识别第 ' + n + ' / ' + to + ' 页…（每页十几秒）';
+          try { all.push(...(await ocrPageToLines(worker, n))); } catch { /* 单页失败跳过 */ }
+        }
+      } finally {
+        try { await worker.terminate(); } catch { /* 已结束 */ }
+      }
     }
     const items = parseTocLines(all, RDR.total);
     RDR.outline = items;
     renderOutlineDraft(items, all);
   } catch (err) {
+    // 失败要能重试：手机上 OCR 偶尔抽一下，重来一次就好，不该逼人回阅读再点一遍。
     view.innerHTML = '<div class="empty">OCR 失败：' + esc(err.message)
-      + '<div class="row" style="margin-top:12px"><button class="btn ghost" id="ocBack2">← 回阅读</button></div></div>';
+      + '<div class="row" style="margin-top:12px"><button class="btn" id="ocRetry">重试</button>'
+      + '<button class="btn ghost" id="ocBack2">← 回阅读</button></div></div>';
+    const rt = document.getElementById('ocRetry');
+    if (rt) rt.onclick = () => ocrOutlineDraft();
     const b = document.getElementById('ocBack2');
     if (b) b.onclick = () => renderReader();
   }
@@ -10983,6 +11159,7 @@ function showBookToc() {
       '<div class="meta"><span>目录</span><span>' + ngToc.length + ' 章 · 已下载 '
       + (b.chapters || []).length + '</span></div>'
       + '<div class="row" style="margin:6px 0 10px"><button class="btn ghost" id="tocBack">← 回正文</button>'
+      + '<button class="btn ghost" id="tocJumpNG">跳到第…节</button>'
       + '<button class="btn" id="moreCh">继续抓 NG 3 章</button></div>'
       + '<div class="list">' + ngToc.map((t) => {
         const idx = Number(t.idx) || 0;
@@ -10995,6 +11172,40 @@ function showBookToc() {
     document.getElementById('tocBack').onclick = () => renderTextBook();
     const mc = document.getElementById('moreCh');
     if (mc) mc.onclick = () => fetchMoreChapters(MORE_BATCH);
+    // §9（2026-12-02）：300 章的书翻目录太慢，补一个「跳到第…节」，跟普通文本书同一个内联框。
+    // 节号 = 目录里的位置（1..N），落到章节的 idx 是 idx-1；没下载的章当场取（同点章节项那条路）。
+    const tjNG = document.getElementById('tocJumpNG');
+    if (tjNG) tjNG.onclick = async () => {
+      const N = ngToc.length;
+      const curCh = (b.chapters || [])[cur];
+      const def = curCh ? String((Number(curCh.idx) || 0) + 1) : '1';
+      const s = await inlineAsk({
+        title: '跳到第几节？（共 ' + N + ' 节）',
+        value: def,
+        inputmode: 'numeric',
+        okText: '跳转',
+        validate: (v) => {
+          const t = String(v).trim();
+          if (!/^\d+$/.test(t)) return '请输入 1 到 ' + N + ' 之间的节号';
+          const n = Number(t);
+          if (n < 1 || n > N) return '节号超出范围（1–' + N + '）';
+          return null;
+        },
+      });
+      if (s === null) return;
+      const idx = Number(s) - 1;
+      const p = (b.chapters || []).findIndex((c) => Number(c.idx) === idx);
+      RDR.pageIdx = 0;
+      if (p >= 0) { gotoChapter(p, 'first'); return; }
+      // P4（2026-12-03）：取章失败要说清楚并留在目录，别静默回到空正文
+      try {
+        const np = await ngLoadChapter(idx);
+        if (np >= 0) gotoChapter(np, 'first');
+        else toast('这一章没下载成功，请重试');
+      } catch (e) {
+        toast('这一章没下载成功，请重试');
+      }
+    };
     view.querySelectorAll('.tocItem').forEach((btn) => {
       btn.onclick = async () => {
         const idx = Number(btn.dataset.idx) || 0;
@@ -11598,22 +11809,23 @@ async function openPendingFileInner() {
     const res = await fetch(info.url);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const blob = await res.blob();
-    const f = new File([blob], info.name, { type: blob.type || info.mime || '' });
+    // §4：分享/浏览器导入同样是「可能拿到哈希名」的一条路（电脑下载后直接在别的 App 里分享过来）
+    const f = restoreOrigName(new File([blob], info.name, { type: blob.type || info.mime || '' }));
     nativeCall('clearPending', {}, 3000).catch(() => {});
     state.tab = 'reader';
     render();
-    const ext = String(info.name || '').split('.').pop().toLowerCase();
+    const ext = String(f.name || '').split('.').pop().toLowerCase();
     if (ext === 'pdf') await openPdfFile(f);
     else if (ext === 'epub') await openEpubBook(f);
     else if (ext === 'docx') await openDocxBook(f);
     else if (ext === 'zip') {
       // 漫画：App 里「存为漫画」把这一章的图打成 zip 交过来
       const n = await importComicZip(f);
-      toast('已载入漫画：' + info.name + '（' + n + ' 张）');
+      toast('已载入漫画：' + f.name + '（' + n + ' 张）');
       return true;
     }
     else await openTextBook(f);
-    toast('已从浏览器载入：' + info.name);
+    toast('已从浏览器载入：' + f.name);      // 哈希名已在 restoreOrigName 里还原，别把云端文件名给人看
     return true;
   } catch (e) {
     toast('载入失败：' + e.message);

@@ -3396,13 +3396,16 @@ class CDP {
       const hint = cloudStatText(null, { queued: 1 });
       await matDelete('smoke-cloud3.pdf|30');
       saveJSON(LS.cloudOnly, []);
-      return { after, dl, links, tip: /电脑端不能直接下载/.test(txt), hint,
+      return { after, dl, links, tip: /电脑端下载网盘文件：点「网盘」打开所在目录/.test(txt),
+        tipRestore: /哈希文件名会自动还原原名/.test(txt), hint,
         link: links[0] || '' };
     `);
     check('云端书库 ④ 浏览器里不建上传队列，且明说「自动上传需要 App」',
       cq4.after === 0 && /自动上传需要 App/.test(cq4.hint || ''), cq4);
-    check('云端书库 ④b 电脑端云端书库：只给网盘链接、不给下载按钮，并写清不能直接下',
-      cq4.dl === 0 && cq4.links.length === 1 && cq4.tip === true
+    // §5（2026-12-02）：提示改成「点网盘打开所在目录 → 下载后导入（哈希名会自动还原）」，
+    // 旧文案「下完导入即可接上」是假的（不改名接不上），断言跟着改口径。
+    check('云端书库 ④b 电脑端云端书库：只给网盘链接、不给下载按钮，并写清去所在目录下、哈希名会还原',
+      cq4.dl === 0 && cq4.links.length === 1 && cq4.tip === true && cq4.tipRestore === true
         && /pan\.baidu\.com\/disk\/main#\/index\?category=all&path=/.test(cq4.link || ''), cq4);
 
     // ── 2026-12-01 js-dialogs：通用内联对话框（9 处替代者）──────────
@@ -3578,6 +3581,101 @@ class CDP {
       /从第 1 页开始，连转 5 页/.test(ocrDlg.allTitle || '') && ocrDlg.busyAfterCancel === false
         && ocrDlg.statusAfterCancel === 0 && ocrDlg.statusAfterOk > 0, ocrDlg);
 
+    // ── §11 / P1（2026-12-03）：桩在「桥层」，不走 ocrCanvasNative 替身 ──
+    // P1 的根因是 coreCall 把桥失败吞成 null；只桩 ocrCanvasNative 钉不住它。
+    // 沿用上一段刚载入的 5 页 ocr.pdf；桥直接回 {ok:false,error:'boom'}，
+    // 真 nativeCall 会 reject，strict 必须第 1 页就停。
+    const ocrNative = await probe('OCR 桥层报错 / 原生优先', `
+      const out = {};
+      const oldPort = window.zenus, oldCtrl = CTRL;
+      const oldEnsure = ensureTesseract, oldHi = renderHiResPageCanvas;
+      const oldParse = parseTocLines, oldDraft = renderOutlineDraft, oldStatus = ocrStatus;
+      const oldOutline = RDR.outline, oldTextMode = RDR.textMode;
+      let mode = 'ok';                      // fail = 桥层 ok:false, error:'boom'
+      const cbs = [], ocrCmds = [];
+      window.zenus = {
+        postMessage(raw) {
+          const m = JSON.parse(raw);
+          if (m.cmd === 'ocr.image') ocrCmds.push(m.cmd);
+          const msg = (mode === 'fail' && m.cmd === 'ocr.image')
+            ? { id: m.id, ok: false, error: 'boom' }
+            : { id: m.id, ok: true,
+                data: { text: '第1章 目录' + String.fromCharCode(10) + '第2章 目录', ms: 5, boxes: 2 } };
+          cbs.forEach((cb) => cb({ data: JSON.stringify(msg) }));
+        },
+        addEventListener(t, cb) { if (t === 'message') cbs.push(cb); },
+      };
+      CTRL = null;
+      let wasmCalls = 0;
+      ensureTesseract = async () => { wasmCalls++; throw new Error('不该走 Tesseract'); };
+      const canvases = [];
+      renderHiResPageCanvas = async (n) => {
+        const c = { width: 1800, height: 2500, page: n,
+                    toDataURL: () => 'data:image/jpeg;base64,QUJD' };
+        canvases.push(c); return c;
+      };
+      parseTocLines = () => [{ title: '第1章', page: 1 }];
+      let draftItems = null;
+      renderOutlineDraft = (items) => { draftItems = items; };
+      ocrStatus = () => {};
+      state.tab = 'reader'; render();
+
+      // ① 桥正常：生成目录走真 nativeCall 两页，不建 Tesseract，画布用完归零
+      const p1 = ocrOutlineDraft();
+      await new Promise((r) => setTimeout(r, 80));
+      const in1 = document.getElementById('inlineDlgInput');
+      if (in1) { in1.value = '1-2'; document.getElementById('inlineDlgOk').click(); }
+      await p1;
+      out.hasPort = !!nativePort();
+      out.wasm = wasmCalls;
+      out.ocrCmds = ocrCmds.length;
+      out.released = canvases.length === 2 && canvases.every((c) => c.width === 0 && c.height === 0);
+      out.draft = draftItems ? draftItems.length : -1;
+
+      // ② 桥层 ok:false：生成目录第 1 页就抛，显示原因 + 重试（旧码吞成空页，跑完 2 页）
+      canvases.length = 0; ocrCmds.length = 0; wasmCalls = 0; mode = 'fail';
+      const p2 = ocrOutlineDraft();
+      await new Promise((r) => setTimeout(r, 80));
+      const in2 = document.getElementById('inlineDlgInput');
+      if (in2) { in2.value = '1-2'; document.getElementById('inlineDlgOk').click(); }
+      await p2;
+      out.failText = document.getElementById('view').textContent;
+      out.retryBtn = !!document.getElementById('ocRetry');
+      out.wasmAfterFail = wasmCalls;
+      out.failCanvases = canvases.length;
+      out.failOcrCmds = ocrCmds.length;
+
+      // ③ 桥层 ok:false：全转第 1 页就停，画布归零，toast 带原因（旧码 coreCall 吞错 → 3 页）
+      canvases.length = 0; ocrCmds.length = 0; ocrBusy = false; RDR.page = 1;
+      const p3 = ocrAllPages();
+      await new Promise((r) => setTimeout(r, 80));
+      const ok3 = document.getElementById('inlineDlgOk');
+      if (ok3) ok3.click();
+      try { await p3; } catch (e) { out.allErr = String(e.message || e); }
+      out.allCanvases = canvases.length;
+      out.allOcrCmds = ocrCmds.length;
+      out.allReleased = canvases.length === 1 && canvases[0].width === 0 && canvases[0].height === 0;
+      out.allToast = Array.from(document.querySelectorAll('div'))
+        .map((d) => d.textContent).filter((t) => t && t.indexOf('全转中止') >= 0).pop() || '';
+
+      window.zenus = oldPort; CTRL = oldCtrl;
+      ensureTesseract = oldEnsure; renderHiResPageCanvas = oldHi;
+      parseTocLines = oldParse; renderOutlineDraft = oldDraft; ocrStatus = oldStatus;
+      RDR.outline = oldOutline; RDR.textMode = oldTextMode;
+      return out;
+    `);
+    check('P1 桥正常：生成目录走真 nativeCall 2 次、不建 Tesseract、画布归零、结果进草稿',
+      ocrNative.hasPort === true && ocrNative.wasm === 0 && ocrNative.draft === 1
+      && ocrNative.ocrCmds === 2 && ocrNative.released === true, ocrNative);
+    check('P1 桥层 ok:false：生成目录第 1 页就抛、显示 boom + 重试（旧码吞错跑完 2 页）',
+      /OCR 失败/.test(ocrNative.failText || '') && /原生 OCR 失败：boom/.test(ocrNative.failText || '')
+      && ocrNative.retryBtn === true && ocrNative.wasmAfterFail === 0
+      && ocrNative.failOcrCmds === 1 && ocrNative.failCanvases === 1, ocrNative);
+    check('P1 桥层 ok:false：全转第 1 页就停、画布释放、toast 含原生 OCR 失败（旧码 3 页才停）',
+      ocrNative.allCanvases === 1 && ocrNative.allOcrCmds === 1 && ocrNative.allReleased === true
+      && /全转中止/.test(ocrNative.allToast || '') && /原生 OCR 失败/.test(ocrNative.allToast || '')
+      && /boom/.test(ocrNative.allToast || ''), ocrNative);
+
     const srcVars = await probe('书源变量', `
       const out = {};
       const oldSources = sources;
@@ -3611,6 +3709,16 @@ class CDP {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await p2;
       out.count = setCount;
+      // §8：空串确定 = 清空变量（原生侧现在真支持）。桥仍要收到一次空串，
+      // 但 toast 不能再说「已保存 0 个变量」——那听着像什么都没做成。
+      const p3 = editSourceVars(0);
+      await new Promise((r) => setTimeout(r, 120));
+      document.getElementById('inlineDlgInput').value = '';
+      document.getElementById('inlineDlgOk').click();
+      await p3;
+      out.clearArgs = setArgs;
+      out.clearToast = document.body.textContent.indexOf('已清空变量') >= 0;
+      out.clearCount = setCount;
       window.zenus = undefined; CTRL = null;
       sources = oldSources; saveJSON(LS.sources, sources);
       return out;
@@ -3620,6 +3728,9 @@ class CDP {
         && !!srcVars.setArgs && srcVars.setArgs.url === 'https://login.example'
         && srcVars.setArgs.vars === 'JWT=new' + String.fromCharCode(10) + 'K=V'
         && srcVars.count === 1, srcVars);
+    check('§8 变量清空：空串确定发空 vars 给桥、toast 说「已清空变量」（旧码说「已保存 0 个变量」必挂）',
+      !!srcVars.clearArgs && srcVars.clearArgs.vars === '' && srcVars.clearToast === true
+      && srcVars.clearCount === 2, srcVars);
 
     const srcConfirm = await probe('书源危险动作确认', `
       const out = {};
@@ -3980,8 +4091,11 @@ class CDP {
         delete texts[cloudDocId(id)];
       }
       settings.textsError = '';
+      // 2026-12-02：这里等的是 #textsSync 异步画出来的「还剩 M 份」（paint -> textsRemaining）。
+      // textsRemaining 要 matAll() 一次 getAll（库里躺着 2MB 那份，实测 ~15ms）+ 逐份算 size，
+      // 原来固定等 20ms 是在赛跑边缘（实测 21ms，改批次 6 时偶然翻车）。等 200ms，断言口径没变。
       const tipNow = async () => { state.tab = 'settings'; renderSettings();
-        await new Promise(r => setTimeout(r, 20));
+        await new Promise(r => setTimeout(r, 200));
         return (document.getElementById('textsSync') || {}).textContent || ''; };
       const gTip0 = await tipNow();
       calls.length = 0;
@@ -4061,6 +4175,328 @@ class CDP {
     check('正文 §2 失败文案用书名、不含 docId 前缀（旧码 docId: 必挂）',
       /失败书名可见\.md/.test(th.err || '') && !/m[0-9a-f]{16}/.test(th.err || '')
       && th.errors.length === 1, th);
+
+    // ── PWA 修复批次 .5（2026-12-02 §1/§2/§3/§4/§7/§9/§10）──
+    // 每条都对应真机现象；「旧代码必挂」的那几条在断言里已经写不出旧值（注释标明）。
+    const pwa6 = await probe('PWA 修复批次 .5', `
+      const out = {};
+      const txt = (id) => { const e = document.getElementById(id); return e ? e.textContent : ''; };
+      const savedTab = state.tab;
+      const red = (el) => !!(el && /b00020|rgb\\(176/.test(el.style.color || ''));
+      // 设置页「本机卡 N 张」里的 N
+      const cardN = () => {
+        const m = /本机卡 (\\d+) 张/.exec(txt('syncAge'));
+        return m ? Number(m[1]) : -1;
+      };
+      // 顶部课程下拉「我的生词（N）」里的 N
+      const mineN = () => {
+        const opt = Array.from(document.querySelectorAll('#courseSel option'))
+          .map((o) => o.textContent).find((t) => t.indexOf('我的生词') >= 0);
+        const m = opt && /我的生词（(\\d+)）/.exec(opt);
+        return m ? Number(m[1]) : -1;
+      };
+      out.learnerReady = !!(state.learner && state.learner.ready);
+
+      // ── §1 僵尸卡：计数、下拉、内存三处同口径 ──
+      state.tab = 'settings'; renderSettings(); renderHeader();
+      const n0 = cardN(), m0 = mineN();
+      out.hasKnownWording = /已掌握 \\d+ 条/.test(txt('syncAge')) && !/生词 \\d+ 个/.test(txt('syncAge'));
+
+      const idA = 'smoke-pwa6-add';
+      userCards.push({ id: idA, front: 'pwa6 建卡', back: 'b', type: 'vocab' });
+      saveJSON(LS.userCards, userCards);
+      renderSettings(); renderHeader();
+      out.addDelta = cardN() - n0;
+      out.addSelDelta = mineN() - m0;
+
+      await softDeleteCard(idA);              // 软删：旧代码只加墓碑不摘内存 → 计数不减（必挂）
+      renderSettings(); renderHeader();
+      out.delDelta = cardN() - (n0 + 1);
+      out.delSelDelta = mineN() - (m0 + 1);
+      out.delFromMem = !userCards.some((c) => c && c.id === idA);
+      out.delTomb = state.learner.deleted.has(idA);
+
+      // 远端墓碑：另一台删了，本机 mergeState 要把它从内存里摘掉并计进 changed
+      const idB = 'smoke-pwa6-remote';
+      userCards.push({ id: idB, front: 'pwa6 远端删', back: 'b', type: 'vocab' });
+      saveJSON(LS.userCards, userCards);
+      renderSettings();
+      const nBeforeB = cardN();
+      const chB = await mergeState({ deleted: [idB] });
+      renderSettings(); renderHeader();
+      out.remoteDelta = cardN() - nBeforeB;
+      out.remoteFromMem = !userCards.some((c) => c && c.id === idB);
+      out.remoteChanged = chB > 0;
+      out.remoteTomb = state.learner.deleted.has(idB);
+      out.lsClean = !(loadJSON(LS.userCards, []) || []).some((c) => c && (c.id === idA || c.id === idB));
+
+      // ── §3 网盘链接导航到目录 ──
+      const panPath = '/apps/Aegis/zenus/p-main/books/m7f5d8d306fc7a460.pdf';
+      const panLink = baiduPanLink(panPath);
+      out.panDir = decodeURIComponent((panLink.split('path=')[1] || ''));
+      out.panNoSlash = (baiduPanLink('nofile').split('path=')[1] || '') === 'nofile';
+      out.panKeepsHashOut = out.panDir.indexOf('m7f5d8d306fc7a460') < 0;
+      // 云端书库那一行的 href 也要是目录（§3 的接线，不只看函数）
+      saveJSON(LS.cloudOnly, [{ docId: 'dpan', key: '云书.pdf|1234', name: '云书.pdf',
+        fileName: 'm7f5d8d306fc7a460.pdf', kind: 'pdf', size: 1234, path: panPath, uploadedAt: 5 }]);
+      const libHtml = cloudLibHtml();
+      const hrefM = /path=([^"&]+)/.exec(libHtml);
+      out.libHrefDir = hrefM ? decodeURIComponent(hrefM[1]) : '';
+      // ── §5 电脑端提示：说清「打开所在目录」和「哈希名会自动还原」 ──
+      out.tipOk = /电脑端下载网盘文件：点「网盘」打开所在目录/.test(libHtml)
+        && /哈希文件名会自动还原原名/.test(libHtml);
+
+      // ── §4 导入时还原哈希文件名（走真实入口 openBookFile）──
+      // 匹配：哈希名 + 记录 → 入库 key 用「原名|大小」
+      saveJSON(LS.cloudOnly, [{ docId: 'd4', key: '真名.txt|20', name: '真名.txt',
+        fileName: 'm0123456789abcdef.txt', kind: 'text', size: 20,
+        path: '/apps/Aegis/zenus/p-main/books/m0123456789abcdef.txt', uploadedAt: 6 }]);
+      await openBookFile({ target: { files: [new File(['x'.repeat(20)], 'm0123456789abcdef.txt', { type: 'text/plain' })] } });
+      out.posKey = RDR.key;
+      out.posName = RDR.book && RDR.book.name;
+      // 哈希名 + 无匹配记录 → 原样
+      await openBookFile({ target: { files: [new File(['y'.repeat(9)], 'mffffffffffffffff.txt', { type: 'text/plain' })] } });
+      out.noMatchKey = RDR.key;
+      // 普通文件名 → 原样（连云记录都不查）
+      await openBookFile({ target: { files: [new File(['z'.repeat(5)], '普通书.txt', { type: 'text/plain' })] } });
+      out.plainName = RDR.key;
+
+      // ── §7 整轮失败也要红（坏 token）──
+      const s7 = { se: settings.syncError, re: settings.syncRecordsError, last: settings.syncLast };
+      settings.syncLast = Date.now(); settings.syncRecordsError = ''; settings.syncError = '读取失败 HTTP 401';
+      state.tab = 'settings'; renderSettings();
+      out.redOnWhole = red(document.getElementById('syncAge'));
+      out.wholeText = txt('syncAge');
+      settings.syncError = ''; settings.syncLast = Date.now(); renderSettings();
+      out.redGone = !red(document.getElementById('syncAge'));
+      out.okText = txt('syncAge');
+      settings.syncError = s7.se; settings.syncRecordsError = s7.re; settings.syncLast = s7.last;
+
+      // ── §9 NG 目录补「跳到第…节」──
+      RDR.kind = 'text';
+      RDR.book = { name: 'NG 书', origin: { ng: true, workKey: 'wk', toc: [
+        { idx: 0, title: '第1章 起' }, { idx: 1, title: '第2章 承' }, { idx: 2, title: '第3章 转' }] },
+        chapters: [{ idx: 0, title: '第1章 起', text: '一'.repeat(60) }] };
+      RDR.ch = 0;
+      showBookToc();
+      out.ngBtn = !!document.getElementById('tocJumpNG');
+      const oldNgLoad = ngLoadChapter;
+      const ngCalls = [];
+      ngLoadChapter = async (idx) => {
+        ngCalls.push(idx);
+        RDR.book.chapters.push({ idx, title: '第' + (idx + 1) + '章', text: '载'.repeat(60) });
+        return RDR.book.chapters.length - 1;
+      };
+      // 旧码没有这个按钮：逐项留空让对应断言 FAIL，别让整个 probe 抛错连坐其它项
+      const tjBtn = document.getElementById('tocJumpNG');
+      if (tjBtn) tjBtn.click();
+      await new Promise((r) => setTimeout(r, 80));
+      out.ngTitle = txt('inlineDlgTitle');
+      const ngIn = document.getElementById('inlineDlgInput');
+      out.ngPrefill = ngIn ? ngIn.value : '';
+      out.ngInputmode = ngIn ? ngIn.getAttribute('inputmode') : '';
+      if (ngIn) {
+        ngIn.value = '9';                                           // 越界：框内红字、不关
+        const ngOk = document.getElementById('inlineDlgOk');
+        if (ngOk) ngOk.click();
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      out.ngErr = txt('inlineDlgErr');
+      out.ngStillOpen = !!document.getElementById('inlineDlg');
+      const ngIn2 = document.getElementById('inlineDlgInput');
+      if (ngIn2) {
+        ngIn2.value = '3';                                          // 未下载的第 3 节
+        const ngOk2 = document.getElementById('inlineDlgOk');
+        if (ngOk2) ngOk2.click();
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      out.ngCh = RDR.ch;
+      out.ngCalls = ngCalls;
+      out.ngDlgGone = !document.getElementById('inlineDlg');
+      ngLoadChapter = oldNgLoad;
+
+      // ── §10 导出：blob 下载不能立即 revoke（真机「下载链接无效」）──
+      const revokes = [], delays = [];
+      const realRevoke = URL.revokeObjectURL, realST = window.setTimeout;
+      URL.revokeObjectURL = (u) => { revokes.push(String(u)); };
+      window.setTimeout = (fn, ms) => { delays.push(Number(ms)); return realST(fn, ms); };
+      state.tab = 'settings'; render(); renderSettings();
+      document.getElementById('exportProg').click();
+      for (let i = 0; i < 40 && !document.body.textContent.includes('系统下载目录'); i++) {
+        await new Promise((r) => realST(r, 50));
+      }
+      window.setTimeout = realST; URL.revokeObjectURL = realRevoke;
+      out.revokeNow = revokes.length;                     // 旧代码 = 1（点完立刻放）
+      out.delayed60 = delays.indexOf(60000) >= 0;         // 排了 60s 后再放
+      out.toastWhere = document.body.textContent.includes('系统下载目录');
+
+      // 收尾：别把假记录/临时卡留在页面上
+      state.learner.deleted.delete(idA); state.learner.deleted.delete(idB);
+      saveJSON(LS.cloudOnly, []);
+      resetBook();
+      state.tab = savedTab; render();
+      return out;
+    `);
+    check('§1 僵尸卡：建卡计数+1、软删计数-1 且列表里没有（旧码不改 softDeleteCard 必挂）',
+      pwa6.learnerReady === true && pwa6.addDelta === 1 && pwa6.addSelDelta === 1
+      && pwa6.delDelta === -1 && pwa6.delSelDelta === -1
+      && pwa6.delFromMem === true && pwa6.delTomb === true && pwa6.lsClean === true, pwa6);
+    check('§1 远端墓碑：mergeState({deleted}) 摘掉本机 userCards、计数减一、计进 changed（旧码必挂）',
+      pwa6.remoteDelta === -1 && pwa6.remoteFromMem === true
+      && pwa6.remoteChanged === true && pwa6.remoteTomb === true, pwa6);
+    check('§2 设置页文案：「本机卡 N 张 · 已掌握 M 条」，不再写「生词 M 个」',
+      pwa6.hasKnownWording === true, pwa6);
+    check('§3 网盘链接指向所在目录（不再是文件路径），无 / 时原样',
+      pwa6.panDir === '/apps/Aegis/zenus/p-main/books' && pwa6.panKeepsHashOut === true
+      && pwa6.panNoSlash === true && pwa6.libHrefDir === '/apps/Aegis/zenus/p-main/books', pwa6);
+    check('§5 电脑端提示：点「网盘」打开目录 + 哈希名会自动还原（旧码两处都不成立）',
+      pwa6.tipOk === true, pwa6);
+    check('§4 哈希名 + 匹配记录 → 入库 key 用原名；无匹配/普通名原样（旧码必挂第一条）',
+      pwa6.posKey === '真名.txt|20' && pwa6.posName === '真名.txt'
+      && pwa6.noMatchKey === 'mffffffffffffffff.txt|9' && pwa6.plainName === '普通书.txt|5', pwa6);
+    check('§7 坏 token：整行变红 + 写「上次失败」；改回后红消失（旧码 red 不含 syncError 必挂）',
+      pwa6.redOnWhole === true && /上次失败：读取失败 HTTP 401/.test(pwa6.wholeText || '')
+      && /上次成功：/.test(pwa6.wholeText || '') && pwa6.redGone === true, pwa6);
+    check('§9 NG 目录「跳到第…节」：有按钮、越界不关窗、填 3 走到未下载的第 3 节',
+      pwa6.ngBtn === true && /共 3 节/.test(pwa6.ngTitle || '') && pwa6.ngPrefill === '1'
+      && pwa6.ngInputmode === 'numeric' && !!pwa6.ngErr && pwa6.ngStillOpen === true
+      && pwa6.ngCh === 1 && (pwa6.ngCalls || []).length === 1 && pwa6.ngCalls[0] === 2, pwa6);
+    check('§10 导出：click 后不立即 revoke（延到 60s），toast 说明去向（旧码 revokeNow=1 必挂）',
+      pwa6.revokeNow === 0 && pwa6.delayed60 === true && pwa6.toastWhere === true, pwa6);
+
+    // ── P3（2026-12-03）ghGet 的 Blobs 回退 + 旧 devices/ 回填失败语义 ──
+    // 桩在 window.fetch（真 ghGet 路径），不桩 ghGet 本身。
+    const p3fix = await probe('P3 ghGet Blobs 回退 / 回填', `
+      const out = {};
+      const enc = ZSync.b64encode.bind(ZSync);
+      const savedGh = window.ghGet, savedPut = window.ghPut, savedZS = window.ZSync;
+      const savedMerge = window.mergeState, savedFetch = window.fetch;
+      const st = { token: settings.syncToken, repo: settings.syncRepo,
+                   mig: settings.devicesMigratedAt, err: settings.devicesBackfillError,
+                   last: settings.syncLast, sErr: settings.syncError, recErr: settings.syncRecordsError };
+      const OLD = JSON.stringify({ cards: [], srs: {}, deleted: [], marker: 'p3-old' });
+      const mkFetch = (blobOk) => {
+        const calls = [];
+        const f = async (url) => {
+          const u = String(url); calls.push(u);
+          const resp = (status, body) => ({ status, ok: status === 200,
+            headers: { get: () => null }, json: async () => body });
+          if (u.indexOf('/git/blobs/') >= 0) {
+            if (!blobOk) return resp(502, {});
+            return resp(200, { content: enc(OLD), encoding: 'base64' });
+          }
+          if (u.indexOf('/contents/devices/old.json') >= 0) {
+            return resp(200, { content: '', encoding: 'none', sha: 'sha-p3-old', size: 1100000 });
+          }
+          if (u.slice(-'/contents/devices'.length) === '/contents/devices') {
+            return resp(200, [{ name: 'old.json' }]);
+          }
+          if (u.indexOf('/contents/') >= 0 && u.indexOf('/devices') < 0) {
+            return resp(200, []);                  // 当前人目录：没有别的设备文件
+          }
+          return resp(404, {});
+        };
+        return { f, calls };
+      };
+      settings.syncToken = 'tok-p3'; settings.syncRepo = 'o/p3';
+      delete settings.devicesMigratedAt; delete settings.devicesBackfillError;
+      window.ZSync = null;                          // 跳过记录层/正文同步，只测整包读与回填
+      window.ghPut = async () => ({});
+      const mergeCalls = [];
+      window.mergeState = async (r) => { mergeCalls.push(r); return 1; };
+
+      // ① >1MB 旧文件：Contents 空正文 + sha → 必须走 blob 取回并真合并
+      let mf = mkFetch(true);
+      window.fetch = mf.f;
+      await syncNow({ quiet: true });
+      out.blobCalls1 = mf.calls.filter((u) => u.indexOf('/git/blobs/') >= 0).length;
+      out.mergeCalls1 = mergeCalls.length;
+      out.marker1 = !!settings.devicesMigratedAt;
+      out.err1 = String(settings.devicesBackfillError || '');
+
+      // ② blob 502：取不到内容就不许写迁移标记，错误要可见
+      mergeCalls.length = 0;
+      delete settings.devicesMigratedAt; delete settings.devicesBackfillError;
+      mf = mkFetch(false);
+      window.fetch = mf.f;
+      await syncNow({ quiet: true });
+      out.blobCalls2 = mf.calls.filter((u) => u.indexOf('/git/blobs/') >= 0).length;
+      out.mergeCalls2 = mergeCalls.length;
+      out.marker2 = !!settings.devicesMigratedAt;
+      out.err2 = String(settings.devicesBackfillError || '');
+
+      window.fetch = savedFetch; window.ghGet = savedGh; window.ghPut = savedPut;
+      window.ZSync = savedZS; window.mergeState = savedMerge;
+      settings.syncToken = st.token; settings.syncRepo = st.repo;
+      if (st.mig === undefined) delete settings.devicesMigratedAt; else settings.devicesMigratedAt = st.mig;
+      if (st.err === undefined) delete settings.devicesBackfillError; else settings.devicesBackfillError = st.err;
+      settings.syncLast = st.last; settings.syncError = st.sErr; settings.syncRecordsError = st.recErr;
+      return out;
+    `);
+    check('P3 ghGet >1MB：encoding:none+sha 走 Blobs 取回、旧 devices 真合并并写迁移标记（旧码必挂）',
+      p3fix.blobCalls1 === 1 && p3fix.mergeCalls1 === 1 && p3fix.marker1 === true && !p3fix.err1, p3fix);
+    check('P3 回填失败：blob 502 → 不写 devicesMigratedAt、错误可见（旧码空正文 skip 后误写标记）',
+      p3fix.blobCalls2 === 1 && p3fix.mergeCalls2 === 0 && p3fix.marker2 === false
+      && /回填失败|取回正文失败/.test(p3fix.err2 || ''), p3fix);
+
+    // ── P4/P5（2026-12-03）边缘兜底 ──
+    const p45fix = await probe('P4/P5 边缘兜底', `
+      const out = {};
+      const savedNg = ngLoadChapter, savedBook = RDR.book, savedCh = RDR.ch, savedKind = RDR.kind;
+      const savedAll = matAll, savedTouch = matTouch, savedRender = renderReader;
+
+      // P4-a：旧材料记录没有 chapters
+      matAll = async () => [{ id: 'p4-no-chapters', name: '老记录', kind: 'text' }];
+      matTouch = async () => {};
+      renderReader = () => {};
+      await openStoredMaterial('p4-no-chapters');
+      out.storedChapters = Array.isArray(RDR.book && RDR.book.chapters) ? RDR.book.chapters.length : -1;
+
+      // P4-b：NG 跳节的 chapters 缺失 + ngLoadChapter reject
+      RDR.kind = 'text';
+      RDR.book = { name: 'NG 空章', origin: { ng: true, workKey: 'wk4', toc: [
+        { idx: 0, title: '第1节' }, { idx: 1, title: '第2节' }] } };
+      RDR.ch = 0;
+      showBookToc();
+      out.ngBtn = !!document.getElementById('tocJumpNG');
+      let called = -1;
+      ngLoadChapter = async (idx) => { called = idx; throw new Error('下载失败'); };
+      const tj = document.getElementById('tocJumpNG');
+      if (tj) tj.click();
+      await new Promise((r) => setTimeout(r, 80));
+      const inp = document.getElementById('inlineDlgInput');
+      if (inp) { inp.value = '2'; const ok = document.getElementById('inlineDlgOk'); if (ok) ok.click(); }
+      await new Promise((r) => setTimeout(r, 120));
+      out.ngCalled = called;
+      out.ngCh = RDR.ch;
+      out.ngToast = document.body.textContent.indexOf('这一章没下载成功，请重试') >= 0;
+      out.ngStillToc = !!document.getElementById('tocJumpNG');
+
+      // P5-a：生词卡归零，courseId 不能还指着「我的生词」
+      const savedCards = userCards, savedCourse = state.courseId, savedLSCards = loadJSON(LS.userCards, []);
+      userCards = []; state.courseId = 'mine'; renderHeader();
+      out.courseAfterZero = state.courseId;
+      out.mineOptionGone = !Array.from(document.querySelectorAll('#courseSel option'))
+        .some((o) => o.textContent.indexOf('我的生词') >= 0);
+      userCards = savedCards; state.courseId = savedCourse; saveJSON(LS.userCards, savedLSCards);
+
+      // P5-b：无 token 早退要清掉上一轮残留的 401 红字
+      const savedTok = settings.syncToken, savedErr = settings.syncError;
+      settings.syncToken = ''; settings.syncError = '读取失败 HTTP 401';
+      await syncNow({ quiet: true });
+      out.errCleared = !settings.syncError;
+      settings.syncToken = savedTok; settings.syncError = savedErr;
+
+      ngLoadChapter = savedNg; matAll = savedAll; matTouch = savedTouch; renderReader = savedRender;
+      RDR.book = savedBook; RDR.ch = savedCh; RDR.kind = savedKind;
+      return out;
+    `);
+    check('P4 旧记录无 chapters 不崩、NG 跳节 chapters 缺失 + 下载失败 toast 并留在目录',
+      p45fix.storedChapters === 0 && p45fix.ngBtn === true && p45fix.ngCalled === 1
+      && p45fix.ngCh === 0 && p45fix.ngToast === true && p45fix.ngStillToc === true, p45fix);
+    check('P5 生词卡归零重置 courseId、无 token 早退清掉旧 401',
+      p45fix.courseAfterZero !== 'mine' && p45fix.mineOptionGone === true
+      && p45fix.errCleared === true, p45fix);
 
     // 收尾：别把页面留在阅读器/对话框上（后续只有静态检查了，但保持干净）
     await cdp.eval(`

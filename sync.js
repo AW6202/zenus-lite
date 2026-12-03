@@ -357,21 +357,51 @@ window.ZSync = (function () {
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     });
-    const api = 'https://api.github.com/repos/' + repo + '/contents/';
+    const apiBase = 'https://api.github.com/repos/' + repo;
+    const api = apiBase + '/contents/';
 
-    async function get(path) {
+    // §6（2026-12-02）：>1MB 的文件 Contents API 只回 `encoding:'none', content:''`（正文另存），
+    // 1.1MB 那本正文就是这么拉的 → 空串 JSON.parse 直接抛 `Unexpected end of JSON input`。
+    // sha 还在，照着它去 Blobs API 取（同样 headers）。base64 太大，只在本轮进程里 memo，
+    // **不进 localStorage 缓存**（1MB 的 base64 塞进去会撑爆配额，反而把整条同步搞坏）。
+    const blobMemo = {};
+    const contentless = (j) => !j || j.encoding === 'none' || !j.content;
+    async function fetchBlob(sha) {
+      if (!sha) throw new Error('云端文件缺少 sha，取不回正文');
+      if (blobMemo[sha] != null) return blobMemo[sha];
+      const r = await f(apiBase + '/git/blobs/' + sha, { headers: headers(), cache: 'no-store' });
+      if (!r.ok) throw new Error('取回正文失败 HTTP ' + r.status);
+      const b = await r.json();
+      if (!b || !b.content) throw new Error('取回正文失败：返回内容为空');
+      blobMemo[sha] = b.content;
+      return b.content;
+    }
+    /** 需要时补正文；改的是返回的副本，缓存里仍存 Contents 的原样（小、不占配额）。 */
+    async function withContent(j) {
+      if (!j || !contentless(j)) return j;
+      return { ...j, content: await fetchBlob(j.sha), encoding: 'base64' };
+    }
+
+    // P2（2026-12-03）：metaOnly = 只要 sha/etag 这类元数据（上传幂等用），
+    // 200 与 304 都原样返回，绝不补 blob —— >1MB 时白下载一次（base64 +33%），
+    // 而且 blob 失败会让 own=null → PUT 丢 sha → 409，整轮同步挂掉。
+    async function get(path, opts) {
+      const metaOnly = !!(opts && opts.metaOnly);
       const etag = cache[path] && cache[path].etag;
       const r = await f(api + path, {
         headers: etag ? { ...headers(), 'If-None-Match': etag } : headers(),
         cache: 'no-store',
       });
-      if (r.status === 304 && cache[path]) return { ...cache[path].json, cached: true };
+      if (r.status === 304 && cache[path]) {
+        const j = { ...cache[path].json, cached: true };
+        return metaOnly ? j : withContent(j);
+      }
       if (r.status === 404) return null;
       if (!r.ok) throw new Error('读取失败 HTTP ' + r.status);
       const j = await r.json();
       cache[path] = { etag: (r.headers && r.headers.get && r.headers.get('etag')) || '', json: j };
       saveCache();
-      return j;
+      return metaOnly ? j : withContent(j);
     }
 
     async function list(dir) {
@@ -477,7 +507,7 @@ window.ZSync = (function () {
     }
 
     // 推自己：先取 sha（ETag 命中时用缓存里的 sha）
-    const own = await driver.get(path).catch(() => null);
+    const own = await driver.get(path, { metaOnly: true }).catch(() => null);  // P2：只要 sha
     const payload = JSON.stringify(state);
     await driver.put(path, payload, own && own.sha);
     return { state, taken, tombstones, revived, devices: seenDevices, uploaded: payload.length, path };
