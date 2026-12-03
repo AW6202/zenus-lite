@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.6';
+const BUILD = '2026-12-03.7';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -253,6 +253,14 @@ async function takeShortcut() {
   render();
 }
 window.addEventListener('zenus:shortcut', () => { takeShortcut(); });
+// 2026-12-03 诊断：启动即打点（证明桥/console 两条链都通）+ 记录被点到的按钮 id。
+console.log('pwa loaded build=' + BUILD + ' native=' + !!nativePort());
+nativeLog('pwa loaded build=' + BUILD);
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  const id = (t && t.id) || '';
+  if (id) console.log('tap #' + id);
+}, true);
 // 2026-12-03 诊断：JS 异常/未处理 rejection 也落进原生日志（网页崩了才知道崩在哪）。
 window.addEventListener('error', (e) => {
   nativeLog('js error ' + (e.message || '') + ' @' + (e.filename || '') + ':' + (e.lineno || 0));
@@ -6818,6 +6826,7 @@ function ocrStatus(text) {
 
 // 渲染一张约 1800px 宽的高清页给 OCR（屏幕画布只有 ~700px，认字太糊）
 async function renderHiResPageCanvas(pageNo) {
+  console.log('hiRes enter page=' + pageNo);
   await nativeLog('hiRes enter page=' + pageNo);
   const page = await RDR.pdf.getPage(pageNo);
   const base = page.getViewport({ scale: 1 });
@@ -6842,8 +6851,10 @@ async function ocrCanvasNative(canvas, opts) {
   try {
     // JPEG 而不是 PNG：1800×2500 的文字页 PNG 常有几 MB，过桥还要 base64 (+33%)；
     // JPEG 0.92 对 OCR 没有可测差别，传输体积小一个量级（2026-11-16 改）。
+    console.log('canvasNative in ' + canvas.width + 'x' + canvas.height + ' strict=' + strict);
     await nativeLog('canvasNative in ' + canvas.width + 'x' + canvas.height + ' strict=' + strict);
     const b64 = String(canvas.toDataURL('image/jpeg', 0.92)).replace(/^data:image\/jpeg;base64,/, '');
+    console.log('toDataURL ok b64=' + b64.length);
     await nativeLog('toDataURL ok b64=' + b64.length);
     const t0 = Date.now();
     // P1（2026-12-03）：coreCall 把所有失败吞成 null，strict 根本接不到异常 ——
@@ -6954,6 +6965,7 @@ async function ocrCurrentPage() {
   const canvas = document.getElementById('pdfCanvas');
   if (!canvas || !canvas.width) return toast('先把这一页渲染出来');
   ocrBusy = true;
+  console.log('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
   await nativeLog('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
   try {
     // ① 手机：先试原生 PaddleOCR（准、快、离线）
