@@ -1,7 +1,7 @@
 // 学习机 Lite — 静态 PWA：内容来自 pack.json，进度存本地，AI 直连 OpenAI 兼容接口
 'use strict';
 
-const BUILD = '2026-12-03.8';
+const BUILD = '2026-12-03.9';
 
 // ── 家庭账户 · 使用者档案（2026-11-30 任务单）──────────────────────
 // 人 = {id, name}：id 只由 ASCII 组成，云端目录与本地库名一律用 id；
@@ -6967,15 +6967,18 @@ async function ocrCurrentPage() {
   ocrBusy = true;
   console.log('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
   await nativeLog('ocrCurrentPage enter page=' + RDR.page + ' canvas=' + canvas.width + 'x' + canvas.height);
-  // 2026-12-03 诊断：先跑一次零张量 selftest（同 shape），把「纯 ORT 崩」和「输入相关崩」分开。
-  try {
-    console.log('selftest start');
-    const st = await nativeCall('ocr.selftest', {}, 180000);
-    console.log('selftest ' + (st && st.result));
-    await nativeLog('selftest ' + (st && st.result));
-  } catch (e) {
-    console.log('selftest err ' + (e && e.message));
-    await nativeLog('selftest err ' + (e && e.message));
+  // 2026-12-03 诊断：零张量 selftest 两档尺寸 —— 小图先过（证明 ORT 基本可用），再上真实尺寸。
+  // 两档之间崩 = 与尺寸/内存相关；第一档就崩 = 纯 ORT/模型问题。
+  for (const size of [{ w: 320, h: 320 }, { w: 1120, h: 1600 }]) {
+    try {
+      console.log('selftest start ' + size.w + 'x' + size.h);
+      const st = await nativeCall('ocr.selftest', size, 180000);
+      console.log('selftest ' + size.w + 'x' + size.h + ' ' + (st && st.result));
+      await nativeLog('selftest ' + size.w + 'x' + size.h + ' ' + (st && st.result));
+    } catch (e) {
+      console.log('selftest err ' + size.w + 'x' + size.h + ' ' + (e && e.message));
+      await nativeLog('selftest err ' + size.w + 'x' + size.h + ' ' + (e && e.message));
+    }
   }
   try {
     // ① 手机：先试原生 PaddleOCR（准、快、离线）
